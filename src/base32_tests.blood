@@ -1,0 +1,83 @@
+/// Unit and edge-case tests for RFC 4648 Base32 encoding and decoding.
+namespace totp
+
+test "base32 RFC 4648 section 10 test vectors (padded and unpadded)" {
+    let empty: [u8; 0] = []
+    assert encode_base32(empty) == ""
+    assert encode_base32_padded(empty) == ""
+    assert decode_base32("")?.len() == 0
+
+    let cases: Vec<(str, str, str)> = [
+        ("f", "MY", "MY======"),
+        ("fo", "MZXQ", "MZXQ===="),
+        ("foo", "MZXW6", "MZXW6==="),
+        ("foob", "MZXW6YQ", "MZXW6YQ="),
+        ("fooba", "MZXW6YTB", "MZXW6YTB"),
+        ("foobar", "MZXW6YTBOI", "MZXW6YTBOI======"),
+        ("12345678901234567890", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
+    ]
+
+    for c in cases {
+        let raw = std.bytes.of_str(c.0)
+        assert encode_base32(raw) == c.1
+        assert encode_base32_padded(raw) == c.2
+        assert decode_base32(c.1)? == raw
+        assert decode_base32(c.2)? == raw
+    }
+}
+
+test "base32 decode accepts lowercase and mixed case" {
+    let want = std.bytes.of_str("foobar")
+    assert decode_base32("mzxw6ytboi")? == want
+    assert decode_base32("mzxw6ytboi======")? == want
+    assert decode_base32("MzXw6YtBoI")? == want
+    let hello_deadbeef: Vec<u8> = b"Hello!\xde\xad\xbe\xef"
+    assert decode_base32("jbswy3dpehpk3pxp")? == hello_deadbeef
+}
+
+test "base32 decode rejects malformed characters, padding, lengths, and non-zero trailing bits" {
+    let bad_inputs: Vec<str> = [
+        // Invalid characters (0, 1, 8, 9, space, hyphen, punctuation)
+        "00000000",
+        "11111111",
+        "88888888",
+        "99999999",
+        "MZXW 6YTB",
+        "MZXW-6YTB",
+        "MZXW6YT!",
+        // Invalid unpadded lengths (rem 1, 3, 6 mod 8)
+        "A",
+        "AAA",
+        "AAAAAA",
+        "AAAAAAAAA",
+        // Bad padding counts or non-multiple-of-8 padded length
+        "MY=",
+        "MY==",
+        "MY===",
+        "MY=====",
+        "MZXQ===",
+        "MZXW6==",
+        "MZXW6YQ==",
+        "=",
+        "========",
+        // Misplaced interior padding
+        "MY==MY==",
+        "MZXW=YTB",
+        // Non-zero unused trailing bits (RFC 4648 §3.5):
+        // 2 chars have 2 unused low bits; 'M' (12) + 'Z' (25 = 0b11001) has bit 0 set
+        "MZ",
+        "MZ======",
+        // 4 chars have 4 unused low bits; 'R' (17 = 0b10001) has bit 0 set
+        "MZXR",
+        "MZXR====",
+        // 5 chars have 1 unused low bit; '7' (31 = 0b11111) has bit 0 set
+        "MZXW7",
+        // 7 chars have 3 unused low bits; 'R' (17 = 0b10001) has bit 0 set
+        "MZXW6YR",
+    ]
+
+    for bad in bad_inputs {
+        let res = try decode_base32(bad)
+        assert res is .Err(.InvalidBase32 { .. })
+    }
+}

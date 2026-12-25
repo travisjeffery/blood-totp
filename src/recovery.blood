@@ -1,0 +1,368 @@
+/// Single-use recovery codes: generation from caller-supplied entropy, formatting,
+/// input normalization, and salted SHA-256 hash storage and constant-time verification.
+namespace totp
+
+/// Default number of character groups in a formatted recovery code (`XXXX-XXXX`).
+pub const DEFAULT_RECOVERY_GROUPS: u64 = 2
+
+/// Default number of characters per group in a formatted recovery code (`XXXX-XXXX`).
+pub const DEFAULT_RECOVERY_GROUP_LEN: u64 = 4
+
+/// Maximum total characters permitted in a single recovery code.
+pub const MAX_RECOVERY_CODE_LEN: u64 = 64
+
+/// Unambiguous 32-character alphabet (5 bits/char, zero modulo bias; excludes `0`, `1`, `I`, `O`).
+priv const RECOVERY_ALPHABET: [u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+/// Domain separation prefix for recovery code hashing.
+priv const RECOVERY_HASH_DOMAIN: [u8; 23] = b"blood-totp:recovery:v1\x00"
+
+/// Lookup table mapping ASCII bytes to `true` iff in [[RECOVERY_ALPHABET]].
+priv fn make_recovery_valid_table() -> [bool; 256] {
+    let table: [bool; 256] = [false; 256]
+    for i in 0..32 {
+        table[RECOVERY_ALPHABET[i].to_u64()] = true
+    }
+    table
+}
+priv const RECOVERY_VALID: [bool; 256] = make_recovery_valid_table()
+
+/// Configuration controlling recovery code length and hyphenated group formatting.
+@derive(Copy, Eq, Hash, Show)
+pub struct RecoveryConfig {
+    /// Number of hyphen-separated groups (default: `2`, e.g. `XXXX-XXXX`).
+    pub groups: u64 = 2
+    /// Number of characters per group (default: `4`, e.g. `XXXX-XXXX`).
+    pub group_len: u64 = 4
+}
+
+/// Default recovery code configuration (`2` groups of `4` characters = 40 bits of entropy).
+@inline
+pub fn RecoveryConfig.default() -> RecoveryConfig {
+    RecoveryConfig {}
+}
+
+/// Validates that `cfg` has positive dimensions within [[MAX_RECOVERY_CODE_LEN]].
+pub fn RecoveryConfig.validate(cfg: RecoveryConfig) fails { Error } {
+    if cfg.groups == 0 {
+        fail .InvalidRecoveryConfig { reason: "groups must be > 0" }
+    }
+    if cfg.group_len == 0 {
+        fail .InvalidRecoveryConfig { reason: "group_len must be > 0" }
+    }
+    if cfg.groups > MAX_RECOVERY_CODE_LEN || cfg.group_len > MAX_RECOVERY_CODE_LEN {
+        fail .InvalidRecoveryConfig { reason: "code length exceeds maximum of $MAX_RECOVERY_CODE_LEN" }
+    }
+    let total = cfg.groups * cfg.group_len
+    if total > MAX_RECOVERY_CODE_LEN {
+        fail .InvalidRecoveryConfig { reason: "code length $total exceeds maximum of $MAX_RECOVERY_CODE_LEN" }
+    }
+}
+
+/// Total unformatted character count (`groups * group_len`) for `cfg`.
+@inline
+pub fn RecoveryConfig.code_len(cfg: RecoveryConfig) -> u64 {
+    cfg.groups * cfg.group_len
+}
+
+/// Number of uniform random bytes required to generate a single recovery code under `cfg`.
+///
+/// Each character consumes exactly 5 bits from the 32-character alphabet (zero modulo bias), so
+/// `bytes_per_code = ceil(code_len * 5 / 8)`.
+@inline
+pub fn RecoveryConfig.bytes_per_code(cfg: RecoveryConfig) -> u64 {
+    let bits = cfg.groups * cfg.group_len * 5
+    (bits + 7) / 8
+}
+
+/// Total random bytes required to generate `count` recovery codes under `cfg`.
+@inline
+pub fn RecoveryConfig.required_bytes(cfg: RecoveryConfig, count: u64) -> u64 {
+    cfg.bytes_per_code() * count
+}
+
+/// Domain-separated SHA-256 digest of a normalized recovery code for safe storage.
+///
+/// Equality (`==`) uses constant-time comparison (`std.crypto.ct_eq_fixed`), and `std.Show`
+/// redacts the digest. Use [[RecoveryCodeHash.to_hex]] and [[RecoveryCodeHash.from_hex]] to
+/// serialize for persistence.
+@derive(Copy)
+pub struct RecoveryCodeHash {
+    priv digest: [u8; 32]
+}
+
+impl std.Eq for RecoveryCodeHash {
+    fn eq(a: Self, b: Self) -> bool {
+        std.crypto.ct_eq_fixed(a.digest, b.digest)
+    }
+}
+
+impl std.Show for RecoveryCodeHash {
+    fn show(_h: Self, mut out: str) {
+        out.push("RecoveryCodeHash(<REDACTED>)")
+    }
+}
+
+/// Constructs a [[RecoveryCodeHash]] from raw 32-byte digest bytes.
+@inline
+pub fn RecoveryCodeHash.from_bytes(digest: [u8; 32]) -> RecoveryCodeHash {
+    RecoveryCodeHash { digest }
+}
+
+/// Returns the underlying 32-byte digest array.
+@inline
+pub fn RecoveryCodeHash.to_bytes(h: RecoveryCodeHash) -> [u8; 32] {
+    h.digest
+}
+
+/// Encodes `h` as a 64-character lowercase hexadecimal string for database storage.
+pub fn RecoveryCodeHash.to_hex(h: RecoveryCodeHash) -> str {
+    std.enc.hex_32(h.digest)
+}
+
+/// Decodes a 64-character hexadecimal string into a [[RecoveryCodeHash]].
+pub fn RecoveryCodeHash.from_hex(s: str) -> RecoveryCodeHash fails { Error } {
+    if s.len() != 64 {
+        fail .InvalidHash { reason: "expected 64 hex characters, got ${s.len()}" }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let n = try {
+        std.enc.hex_decode(s, mut out)?
+    } catch {
+        std.Malformed { at } => fail .InvalidHash { reason: "invalid hex digit at byte $at" }
+    }
+    if n != 32 {
+        fail .InvalidHash { reason: "decoded $n bytes, expected 32" }
+    }
+    RecoveryCodeHash { digest: out }
+}
+
+/// Whether `code` (after normalization) matches stored hash `h` under `salt` in constant time.
+pub fn RecoveryCodeHash.matches(h: RecoveryCodeHash, code: str, salt: [u8] = b"") -> bool {
+    let .Ok(computed) = try hash_recovery_code(code, salt) else {
+        return false
+    }
+    h == computed
+}
+
+/// Normalizes a user-entered recovery code by stripping ASCII spaces, tabs, hyphens (`-`), and
+/// underscores (`_`), uppercasing ASCII letters, and validating membership in the unambiguous
+/// recovery alphabet (`2-9`, `A-H`, `J-N`, `P-Z`).
+pub fn normalize_recovery_code(input: str) -> str fails { Error } {
+    let raw: [u8] = input
+    let buf = std.bytes.Bytes.with_capacity(raw.len())
+    defer wipe_bytes(mut buf)
+    normalize_recovery_into(raw, mut buf)?
+    let text = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .InvalidRecoveryCode { reason: "non-UTF-8 recovery code" }
+    }
+    text
+}
+
+/// Formats a recovery code into hyphen-separated groups according to `config`.
+///
+/// Normalizes `code` first and requires its normalized length to equal `config.code_len()`.
+pub fn format_recovery_code(
+    code: str,
+    config: RecoveryConfig = RecoveryConfig.default(),
+) -> str fails { Error } {
+    config.validate()?
+    let raw: [u8] = code
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    defer wipe_bytes(mut norm)
+    normalize_recovery_into(raw, mut norm)?
+
+    let expected_len = config.code_len()
+    if norm.len() != expected_len {
+        fail .InvalidRecoveryCode {
+            reason: "expected $expected_len characters after normalization, got ${norm.len()}",
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(expected_len + config.groups - 1)
+    defer wipe_bytes(mut out)
+    let nv = norm.view_of()
+    for g in 0..config.groups {
+        if g > 0 { out.push_byte('-') }
+        let start = g * config.group_len
+        out.push_bytes(nv[start..(start + config.group_len)])
+    }
+
+    let text = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .InvalidRecoveryCode { reason: "failed to format recovery code" }
+    }
+    text
+}
+
+/// Computes the domain-separated SHA-256 [[RecoveryCodeHash]] for `code` after normalization.
+///
+/// Pass an optional per-account `salt` (for example, a user ID or random 16-byte salt) to bind
+/// stored hashes to an account; pass `b""` (the default) for unsalted hashing.
+pub fn hash_recovery_code(code: str, salt: [u8] = b"") -> RecoveryCodeHash fails { Error } {
+    let raw: [u8] = code
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    defer wipe_bytes(mut norm)
+    normalize_recovery_into(raw, mut norm)?
+
+    let salt_len = salt.len()
+    let len_be: [u8; 8] = [
+        ((salt_len >> 56) & 0xff).to_u8(),
+        ((salt_len >> 48) & 0xff).to_u8(),
+        ((salt_len >> 40) & 0xff).to_u8(),
+        ((salt_len >> 32) & 0xff).to_u8(),
+        ((salt_len >> 24) & 0xff).to_u8(),
+        ((salt_len >> 16) & 0xff).to_u8(),
+        ((salt_len >> 8) & 0xff).to_u8(),
+        (salt_len & 0xff).to_u8(),
+    ]
+
+    let hasher = std.crypto.Sha256.new()
+    hasher.update(RECOVERY_HASH_DOMAIN)
+    hasher.update(len_be)
+    hasher.update(salt)
+    hasher.update(norm.view_of())
+
+    let digest: [u8; 32] = [0u8; 32]
+    hasher.finish_into_wipe(mut digest)
+    RecoveryCodeHash { digest }
+}
+
+/// Generates `count` formatted recovery codes from caller-supplied `random_bytes`.
+///
+/// Requires `random_bytes.len() >= config.required_bytes(count)`. Because the library declares
+/// `caps: []`, callers obtain cryptographically secure random bytes from `std.sys.Random` (or
+/// deterministic test vectors) and pass them in explicitly.
+pub fn generate_recovery_codes(
+    random_bytes: [u8],
+    count: u64,
+    config: RecoveryConfig = RecoveryConfig.default(),
+) -> Vec<str> fails { Error } {
+    config.validate()?
+    let per_code = config.bytes_per_code()
+    if count > 0 && per_code > std.u64.MAX / count {
+        fail .InvalidRecoveryConfig { reason: "requested recovery code count overflows byte requirement" }
+    }
+    let required = per_code * count
+    if random_bytes.len() < required {
+        fail .InsufficientEntropy { required, provided: random_bytes.len() }
+    }
+
+    let codes = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        let slice = random_bytes[(i * per_code)..((i + 1) * per_code)]
+        codes.push(encode_recovery_code(slice, config))
+    }
+    codes
+}
+
+/// Generates `count` display recovery codes along with their [[RecoveryCodeHash]] values for storage.
+///
+/// Present the returned plaintext codes to the user once and persist only the hashes.
+pub fn generate_recovery_set(
+    random_bytes: [u8],
+    count: u64,
+    config: RecoveryConfig = RecoveryConfig.default(),
+    salt: [u8] = b"",
+) -> (Vec<str>, Vec<RecoveryCodeHash>) fails { Error } {
+    let codes = generate_recovery_codes(random_bytes, count, config)?
+    let hashes = Vec.with_capacity<RecoveryCodeHash>(count)
+    for code in codes {
+        hashes.push(hash_recovery_code(code, salt)?)
+    }
+    (codes, hashes)
+}
+
+/// Verifies `code` against every stored hash in `hashes` in constant time without early exit.
+///
+/// Returns `.Some(index)` for the first matching hash so the caller can mark it consumed, or
+/// `.None` if `code` is malformed or matches no hash.
+pub fn verify_recovery_code(
+    code: str,
+    hashes: [RecoveryCodeHash],
+    salt: [u8] = b"",
+) -> Option<u64> {
+    let .Ok(computed) = try hash_recovery_code(code, salt) else {
+        return .None
+    }
+
+    let matched = false
+    let matched_idx: u64 = 0
+    for i in 0..hashes.len() {
+        let eq = hashes[i] == computed
+        if eq && !matched {
+            matched = true
+            matched_idx = i
+        }
+    }
+    if matched { .Some(matched_idx) } else { .None }
+}
+
+/// Verifies `code` against `hashes` in constant time and removes the matching hash in place.
+///
+/// Returns `true` if a matching hash was found and consumed, or `false` otherwise.
+pub fn consume_recovery_code(
+    code: str,
+    mut hashes: Vec<RecoveryCodeHash>,
+    salt: [u8] = b"",
+) -> bool {
+    let .Some(idx) = verify_recovery_code(code, hashes.view_of(), salt) else {
+        return false
+    }
+    match (try hashes.remove(idx)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Normalizes `raw` recovery code bytes into `out`, validating alphabet membership.
+priv fn normalize_recovery_into(raw: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == ' ' || b == '\t' || b == '-' || b == '_' {
+            continue
+        }
+        let u = ascii_upper(b)
+        if !RECOVERY_VALID[u.to_u64()] {
+            fail .InvalidRecoveryCode { reason: "invalid character at byte $i" }
+        }
+        out.push_byte(u)
+    }
+    if out.len() == 0 {
+        fail .InvalidRecoveryCode { reason: "recovery code must not be empty" }
+    }
+}
+
+/// Encodes `entropy` into one formatted recovery code by extracting 5-bit chunks MSB-first.
+priv fn encode_recovery_code(entropy: [u8], config: RecoveryConfig) -> str {
+    let total_chars = config.code_len()
+    let out = std.bytes.Bytes.with_capacity(total_chars + config.groups - 1)
+    let bit_pos: u64 = 0
+    for g in 0..config.groups {
+        if g > 0 { out.push_byte('-') }
+        for _ in 0..config.group_len {
+            let idx = read_5_bits(entropy, bit_pos)
+            out.push_byte(RECOVERY_ALPHABET[idx])
+            bit_pos += 5
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads 5 bits MSB-first starting at `bit_pos` from `bytes`.
+priv fn read_5_bits(bytes: [u8], bit_pos: u64) -> u64 {
+    let byte_idx = bit_pos / 8
+    let bit_off = bit_pos % 8
+    let hi = bytes[byte_idx].to_u64()
+    if bit_off <= 3 {
+        (hi >> (3 - bit_off)) & 0x1fu64
+    } else {
+        let lo = bytes[byte_idx + 1].to_u64()
+        let shift_hi = bit_off - 3
+        let shift_lo = 11 - bit_off
+        ((hi << shift_hi) | (lo >> shift_lo)) & 0x1fu64
+    }
+}

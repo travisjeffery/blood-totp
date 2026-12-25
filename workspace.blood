@@ -1,0 +1,6 @@
+/// `blood-totp` workspace: pure-Blood TOTP/HOTP (RFC 6238/4226), Base32,
+/// `otpauth://` URI codec, and hashed recovery codes.
+Workspace {
+    toolchain: "0.0.22"
+    members: [".", "examples"]
+}

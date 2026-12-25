@@ -1,0 +1,115 @@
+/// RFC 6238 TOTP (Time-Based One-Time Password) generation, window verification, and replay checks.
+namespace totp
+
+/// Computes the RFC 6238 time-step counter `T = floor((unix_time - t0) / period)`.
+pub fn time_step(
+    unix_time: u64,
+    period: u64 = DEFAULT_PERIOD,
+    t0: u64 = DEFAULT_T0,
+) -> u64 fails { Error } {
+    if period == 0 {
+        fail .InvalidPeriod { period: 0 }
+    }
+    if unix_time < t0 {
+        fail .TimeBeforeEpoch { unix_time, t0 }
+    }
+    (unix_time - t0) / period
+}
+
+/// Computes the numeric TOTP value (`0 .. 10^digits`) for `secret` at `unix_time`.
+pub fn totp_code(
+    secret: [u8],
+    unix_time: u64,
+    config: TotpConfig = TotpConfig.default(),
+) -> u32 fails { Error } {
+    validate_secret(secret)?
+    config.validate()?
+    let step = time_step(unix_time, config.period, config.t0)?
+    hotp_code_unchecked(secret, step, config.hotp_config())
+}
+
+/// Computes the zero-padded decimal TOTP string (6–8 digits) for `secret` at `unix_time`.
+pub fn totp(
+    secret: [u8],
+    unix_time: u64,
+    config: TotpConfig = TotpConfig.default(),
+) -> str fails { Error } {
+    let code = totp_code(secret, unix_time, config)?
+    format_code(code, config.digits)?
+}
+
+/// Verifies a TOTP `code` at `unix_time` with configurable skew window and optional monotonic
+/// replay protection (`options.last_used_step`).
+///
+/// Compares codes in constant time via `std.crypto.ct_eq_fixed` and evaluates every step in
+/// `[step - window ..= step + window]` without early exit. On [[Verification.Valid]], persist
+/// `step` as the new `last_used_step` to block replay of the same or earlier time steps.
+pub fn verify_totp(
+    secret: [u8],
+    code: str,
+    unix_time: u64,
+    config: TotpConfig = TotpConfig.default(),
+    options: VerifyOptions = VerifyOptions.default(),
+) -> Verification fails { Error } {
+    let last_used = options.last_used_step
+    verify_totp_with(secret, code, unix_time, config, options.window) { step =>
+        match last_used {
+            .Some(last) => step <= last
+            .None => false
+        }
+    }?
+}
+
+/// Verifies a TOTP `code` at `unix_time` with a caller-supplied replay-protection hook `is_used`.
+///
+/// `is_used(step)` is consulted when a candidate time-step matches `code` and should return `true`
+/// if `step` has already been consumed (for example, checking a persisted `last_used_step` or a
+/// cache of recently used counters). Every step in `[step - window ..= step + window]` is evaluated
+/// in constant time without early exit; if multiple steps in the window collide, the step closest
+/// to the current time step wins (ties prefer the earlier step).
+pub fn verify_totp_with(
+    secret: [u8],
+    code: str,
+    unix_time: u64,
+    config: TotpConfig = TotpConfig.default(),
+    window: u64 = DEFAULT_WINDOW,
+    is_used: u64 -> bool,
+) -> Verification fails { Error } {
+    validate_secret(secret)?
+    config.validate()?
+
+    let current = time_step(unix_time, config.period, config.t0)?
+    let code_bytes: [u8] = code
+    if !is_valid_code_syntax(code_bytes, config.digits) {
+        return .Invalid
+    }
+
+    let lo: u64 = if current >= window { current - window } else { 0 }
+    let hi: u64 = if std.u64.MAX - current >= window { current + window } else { std.u64.MAX }
+    let hcfg = config.hotp_config()
+
+    let matched = false
+    let best_step: u64 = 0
+    let best_dist: u64 = std.u64.MAX
+
+    loop (step: u64 = lo) {
+        let expected = hotp_code_unchecked(secret, step, hcfg)
+        let eq = code_matches_digits(code_bytes, expected, config.digits)
+        let dist: u64 = if step >= current { step - current } else { current - step }
+        if eq && (!matched || dist < best_dist) {
+            matched = true
+            best_step = step
+            best_dist = dist
+        }
+        if step == hi { break }
+        continue(step + 1)
+    }
+
+    if !matched {
+        return .Invalid
+    }
+    if is_used(best_step) {
+        return .Replayed { step: best_step }
+    }
+    .Valid { step: best_step }
+}

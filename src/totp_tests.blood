@@ -1,0 +1,145 @@
+/// Unit tests and RFC 6238 Appendix B test vectors for TOTP.
+namespace totp
+
+test "TOTP RFC 6238 Appendix B test vectors (SHA1, SHA256, SHA512)" {
+    let sec1 = b"12345678901234567890"
+    let sec256 = b"12345678901234567890123456789012"
+    let sec512 = b"1234567890123456789012345678901234567890123456789012345678901234"
+
+    let cfg1 = TotpConfig.default().with_algorithm(.Sha1).with_digits(8).with_period(30)
+    let cfg256 = TotpConfig.default().with_algorithm(.Sha256).with_digits(8).with_period(30)
+    let cfg512 = TotpConfig.default().with_algorithm(.Sha512).with_digits(8).with_period(30)
+
+    let times: [u64; 6] = [59, 1_111_111_109, 1_111_111_111, 1_234_567_890, 2_000_000_000, 20_000_000_000]
+    let exp1: [str; 6] = ["94287082", "07081804", "14050471", "89005924", "69279037", "65353130"]
+    let exp256: [str; 6] = ["46119246", "68084774", "67062674", "91819424", "90698825", "77737706"]
+    let exp512: [str; 6] = ["90693936", "25091201", "99943326", "93441116", "38618901", "47863826"]
+
+    for i in 0..6 {
+        let t = times[i]
+        assert totp(sec1, t, cfg1)? == exp1[i]
+        assert totp(sec256, t, cfg256)? == exp256[i]
+        assert totp(sec512, t, cfg512)? == exp512[i]
+
+        let v1 = verify_totp(sec1, exp1[i], t, cfg1, VerifyOptions.default().with_window(0))?
+        assert v1 == .Valid { step: t / 30 }
+        let v256 = verify_totp(sec256, exp256[i], t, cfg256, VerifyOptions.default().with_window(0))?
+        assert v256 == .Valid { step: t / 30 }
+        let v512 = verify_totp(sec512, exp512[i], t, cfg512, VerifyOptions.default().with_window(0))?
+        assert v512 == .Valid { step: t / 30 }
+    }
+}
+
+test "TOTP window verification accepts +/- window steps and rejects outside" {
+    let secret = b"12345678901234567890"
+    let cfg = TotpConfig.default()
+    let base_time: u64 = 3000 // step 100
+
+    let code_98 = totp(secret, base_time - 60, cfg)?
+    let code_99 = totp(secret, base_time - 30, cfg)?
+    let code_100 = totp(secret, base_time, cfg)?
+    let code_101 = totp(secret, base_time + 30, cfg)?
+    let code_102 = totp(secret, base_time + 60, cfg)?
+
+    let opts = VerifyOptions.default().with_window(1)
+    assert verify_totp(secret, code_98, base_time, cfg, opts)? == .Invalid
+    assert verify_totp(secret, code_99, base_time, cfg, opts)? == .Valid { step: 99 }
+    assert verify_totp(secret, code_100, base_time, cfg, opts)? == .Valid { step: 100 }
+    assert verify_totp(secret, code_101, base_time, cfg, opts)? == .Valid { step: 101 }
+    assert verify_totp(secret, code_102, base_time, cfg, opts)? == .Invalid
+
+    // Window 0 accepts only exact step
+    let strict = VerifyOptions.default().with_window(0)
+    assert verify_totp(secret, code_99, base_time, cfg, strict)? == .Invalid
+    assert verify_totp(secret, code_100, base_time, cfg, strict)? == .Valid { step: 100 }
+    assert verify_totp(secret, code_101, base_time, cfg, strict)? == .Invalid
+}
+
+test "TOTP monotonic replay protection and custom replay hook" {
+    let secret = b"12345678901234567890"
+    let cfg = TotpConfig.default()
+    let base_time: u64 = 3000 // step 100
+
+    let code_99 = totp(secret, base_time - 30, cfg)?
+    let code_100 = totp(secret, base_time, cfg)?
+    let code_101 = totp(secret, base_time + 30, cfg)?
+
+    // First use at step 100 succeeds
+    let first = verify_totp(secret, code_100, base_time, cfg, VerifyOptions.default())?
+    assert first.is_valid()
+    assert first.step() == .Some(100)
+
+    // Replay of step 100 or older step 99 is rejected with Replayed
+    let opts_after = VerifyOptions.default().with_last_used_step(100)
+    let replay_same = verify_totp(secret, code_100, base_time, cfg, opts_after)?
+    assert replay_same == .Replayed { step: 100 }
+    assert !replay_same.is_valid()
+    assert replay_same.step() == .None
+
+    let replay_older = verify_totp(secret, code_99, base_time, cfg, opts_after)?
+    assert replay_older == .Replayed { step: 99 }
+
+    // Newer step 101 within window still succeeds
+    let next_ok = verify_totp(secret, code_101, base_time, cfg, opts_after)?
+    assert next_ok == .Valid { step: 101 }
+
+    // Custom set-backed replay hook allows non-monotonic out-of-order steps while rejecting exact reuse
+    let used = Set.new<u64>()
+    used.insert(100)
+    let hook_replay = verify_totp_with(secret, code_100, base_time, cfg, 1) { s => used.contains(s) }?
+    assert hook_replay == .Replayed { step: 100 }
+    let hook_other = verify_totp_with(secret, code_99, base_time, cfg, 1) { s => used.contains(s) }?
+    assert hook_other == .Valid { step: 99 }
+}
+
+test "TOTP custom period, custom t0, epoch boundaries, and errors" {
+    let secret = b"12345678901234567890"
+    let cfg = TotpConfig.default().with_period(60).with_t0(1000)
+
+    assert time_step(1000, 60, 1000)? == 0
+    assert time_step(1059, 60, 1000)? == 0
+    assert time_step(1060, 60, 1000)? == 1
+
+    // Code at t=1000 matches step 0, saturating low window bound at 0 without underflow
+    let c0 = totp(secret, 1000, cfg)?
+    assert verify_totp(secret, c0, 1000, cfg, VerifyOptions.default().with_window(5))? == .Valid { step: 0 }
+
+    // unix_time < t0 fails cleanly
+    assert (try totp(secret, 999, cfg)) is .Err(.TimeBeforeEpoch { unix_time: 999, t0: 1000 })
+    assert (try time_step(999, 60, 1000)) is .Err(.TimeBeforeEpoch { unix_time: 999, t0: 1000 })
+
+    // Invalid period and digits
+    assert (try totp(secret, 1000, TotpConfig.default().with_period(0))) is .Err(.InvalidPeriod { period: 0 })
+    assert (try totp(secret, 1000, TotpConfig.default().with_digits(4))) is .Err(.InvalidDigits { digits: 4 })
+
+    // Syntax errors return Invalid (not Err)
+    assert verify_totp(secret, "abcdef", 1000, cfg, VerifyOptions.default())? == .Invalid
+    assert verify_totp(secret, "12345", 1000, cfg, VerifyOptions.default())? == .Invalid
+}
+
+test "TOTP saturates upper window bound near u64.MAX and formats errors cleanly" {
+    let secret = b"12345678901234567890"
+    let cfg = TotpConfig.default().with_period(1)
+    let max_code = totp(secret, std.u64.MAX, cfg)?
+    let res = verify_totp(secret, max_code, std.u64.MAX, cfg, VerifyOptions.default().with_window(2))?
+    assert res == .Valid { step: std.u64.MAX }
+
+    // Algorithm metadata and Show impl for Error variants
+    assert Algorithm.Sha1.as_str() == "SHA1" && Algorithm.Sha1.digest_len() == 20
+    assert Algorithm.Sha256.as_str() == "SHA256" && Algorithm.Sha256.digest_len() == 32
+    assert Algorithm.Sha512.as_str() == "SHA512" && Algorithm.Sha512.digest_len() == 64
+    assert Algorithm.parse("sha1")? == .Sha1
+    assert Algorithm.parse("SHA256")? == .Sha256
+    assert Algorithm.parse("Sha512")? == .Sha512
+
+    assert std.text.show(Error.EmptySecret).contains("secret")
+    assert std.text.show(Error.InvalidDigits { digits: 5 }).contains("5")
+    assert std.text.show(Error.InvalidPeriod { period: 0 }).contains("0")
+    assert std.text.show(Error.TimeBeforeEpoch { unix_time: 1, t0: 2 }).contains("precedes")
+    assert std.text.show(Error.InvalidBase32 { at: 3, reason: "bad" }).contains("3")
+    assert std.text.show(Error.InvalidUri { reason: "oops" }).contains("oops")
+    assert std.text.show(Error.InvalidRecoveryConfig { reason: "zero" }).contains("zero")
+    assert std.text.show(Error.InsufficientEntropy { required: 5, provided: 2 }).contains("5")
+    assert std.text.show(Error.InvalidRecoveryCode { reason: "empty" }).contains("empty")
+    assert std.text.show(Error.InvalidHash { reason: "len" }).contains("len")
+}

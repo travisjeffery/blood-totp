@@ -1,0 +1,168 @@
+/// RFC 4226 HOTP (HMAC-Based One-Time Password) generation and verification.
+namespace totp
+
+/// Computes the numeric HOTP value (`0 .. 10^digits`) for `secret` and 64-bit `counter`.
+///
+/// Implements RFC 4226 §5.3 dynamic truncation over HMAC-SHA-1, HMAC-SHA-256, or HMAC-SHA-512,
+/// wiping temporary HMAC buffers before returning.
+pub fn hotp_code(
+    secret: [u8],
+    counter: u64,
+    config: HotpConfig = HotpConfig.default(),
+) -> u32 fails { Error } {
+    validate_secret(secret)?
+    config.validate()?
+    hotp_code_unchecked(secret, counter, config)
+}
+
+/// Computes the zero-padded decimal HOTP string (6–8 digits) for `secret` and `counter`.
+pub fn hotp(
+    secret: [u8],
+    counter: u64,
+    config: HotpConfig = HotpConfig.default(),
+) -> str fails { Error } {
+    let code = hotp_code(secret, counter, config)?
+    format_code(code, config.digits)?
+}
+
+/// Formats a numeric OTP `code` as a zero-padded decimal string of `digits` (`6..=8`) characters.
+pub fn format_code(code: u32, digits: u8) -> str fails { Error } {
+    validate_digits(digits)?
+    let d = digits.to_u64()
+    let buf: [u8; 8] = [0u8; 8]
+    write_code_digits(code, digits, mut buf)
+    let out = std.text.from_utf8_lossy(buf[0..d])
+    std.mem.volatile_zero(mut buf)
+    out
+}
+
+/// Verifies `code` against `secret` over counters `counter ..= counter + lookahead` (saturating).
+///
+/// Compares codes in constant time via `std.crypto.ct_eq_fixed` and evaluates every counter in the
+/// lookahead window without early exit. Returns `.Some(matched_counter)` on match (the smallest
+/// matching counter) so the caller can advance the stored counter to `matched_counter + 1`
+/// (RFC 4226 §7.2), or `.None` if no counter matched.
+pub fn verify_hotp(
+    secret: [u8],
+    code: str,
+    counter: u64,
+    config: HotpConfig = HotpConfig.default(),
+    lookahead: u64 = 0,
+) -> Option<u64> fails { Error } {
+    validate_secret(secret)?
+    config.validate()?
+
+    let code_bytes: [u8] = code
+    if !is_valid_code_syntax(code_bytes, config.digits) {
+        return .None
+    }
+
+    let hi: u64 = if std.u64.MAX - counter >= lookahead {
+        counter + lookahead
+    } else {
+        std.u64.MAX
+    }
+
+    let matched = false
+    let matched_counter: u64 = 0
+    loop (c: u64 = counter) {
+        let expected = hotp_code_unchecked(secret, c, config)
+        let eq = code_matches_digits(code_bytes, expected, config.digits)
+        if eq && !matched {
+            matched = true
+            matched_counter = c
+        }
+        if c == hi { break }
+        continue(c + 1)
+    }
+
+    if matched { .Some(matched_counter) } else { .None }
+}
+
+/// Computes HOTP after `secret` and `config` have already been validated.
+priv fn hotp_code_unchecked(secret: [u8], counter: u64, config: HotpConfig) -> u32 {
+    let msg: [u8; 8] = [
+        ((counter >> 56) & 0xff).to_u8(),
+        ((counter >> 48) & 0xff).to_u8(),
+        ((counter >> 40) & 0xff).to_u8(),
+        ((counter >> 32) & 0xff).to_u8(),
+        ((counter >> 24) & 0xff).to_u8(),
+        ((counter >> 16) & 0xff).to_u8(),
+        ((counter >> 8) & 0xff).to_u8(),
+        (counter & 0xff).to_u8(),
+    ]
+
+    let mac: [u8; 64] = [0u8; 64]
+    defer std.mem.volatile_zero(mut mac)
+
+    let mac_len: u64 = match config.algorithm {
+        .Sha1 => {
+            std.crypto.hmac_sha1_into(secret, msg, mut mac[0..20])
+            20
+        }
+        .Sha256 => {
+            std.crypto.hmac_sha256_into(secret, msg, mut mac[0..32])
+            32
+        }
+        .Sha512 => {
+            std.crypto.hmac_sha512_into(secret, msg, mut mac[0..64])
+            64
+        }
+    }
+
+    let offset: u64 = (mac[mac_len - 1] & 0x0fu8).to_u64()
+    let binary: u32 = ((mac[offset] & 0x7fu8).to_u32() << 24)
+        | (mac[offset + 1].to_u32() << 16)
+        | (mac[offset + 2].to_u32() << 8)
+        | mac[offset + 3].to_u32()
+
+    let modulus: u32 = digits_modulus(config.digits)
+    binary % modulus
+}
+
+/// Returns `10^digits` for validated `digits` in `6..=8`.
+@inline
+priv fn digits_modulus(digits: u8) -> u32 {
+    if digits == 6 {
+        1_000_000u32
+    } else if digits == 7 {
+        10_000_000u32
+    } else {
+        100_000_000u32
+    }
+}
+
+/// Writes `digits` zero-padded ASCII decimal bytes for `code` into `out[0..digits]`.
+priv fn write_code_digits(code: u32, digits: u8, mut out: [u8]) {
+    let d = digits.to_u64()
+    let zero: u32 = '0'
+    let rem = code % digits_modulus(digits)
+    let i = d
+    while i > 0 {
+        i -= 1
+        out[i] = (zero + (rem % 10)).to_u8()
+        rem /= 10
+    }
+}
+
+/// Checks whether `candidate` has exact length `digits` and contains only ASCII `'0'..'9'`.
+priv fn is_valid_code_syntax(candidate: [u8], digits: u8) -> bool {
+    let d = digits.to_u64()
+    if candidate.len() != d { return false }
+    for i in 0..d {
+        let b = candidate[i]
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Constant-time comparison of `candidate[0..digits]` against `expected_code` formatted as ASCII.
+priv fn code_matches_digits(candidate: [u8], expected_code: u32, digits: u8) -> bool {
+    let d = digits.to_u64()
+    if candidate.len() != d { return false }
+    let expected: [u8; 8] = [0u8; 8]
+    write_code_digits(expected_code, digits, mut expected)
+    let ok = std.crypto.ct_eq_fixed(candidate[0..d], expected[0..d])
+    std.mem.volatile_zero(mut expected)
+    ok
+}

@@ -1,0 +1,108 @@
+/// Unit and edge-case tests for recovery code generation, normalization, hashing, and consumption.
+namespace totp
+
+test "recovery code generation, formatting, and alphabet invariants" {
+    let cfg = RecoveryConfig.default()
+    assert cfg.code_len() == 8
+    assert cfg.bytes_per_code() == 5
+    assert cfg.required_bytes(4) == 20
+
+    let entropy: [u8; 20] = [
+        0x00, 0x11, 0x22, 0x33, 0x44,
+        0x55, 0x66, 0x77, 0x88, 0x99,
+        0xaa, 0xbb, 0xcc, 0xdd, 0xee,
+        0xff, 0x12, 0x34, 0x56, 0x78,
+    ]
+    let codes = generate_recovery_codes(entropy, 4, cfg)?
+    assert codes.len() == 4
+
+    for code in codes {
+        assert code.len() == 9 // XXXX-XXXX
+        let b: [u8] = code
+        assert b[4] == '-'
+        // Re-formatting is idempotent and normalization produces 8 unambiguous chars
+        assert format_recovery_code(code, cfg)? == code
+        let norm = normalize_recovery_code(code)?
+        assert norm.len() == 8
+        assert !norm.contains("0") && !norm.contains("1") && !norm.contains("I") && !norm.contains("O")
+    }
+
+    // All-zero entropy maps to first alphabet character ('2')
+    let zeros: [u8; 5] = [0u8; 5]
+    let zcodes = generate_recovery_codes(zeros, 1, cfg)?
+    assert zcodes[0] == "2222-2222"
+
+    // All-0xff entropy maps to last alphabet character ('Z')
+    let ones: [u8; 5] = [0xffu8; 5]
+    let ocodes = generate_recovery_codes(ones, 1, cfg)?
+    assert ocodes[0] == "ZZZZ-ZZZZ"
+}
+
+test "recovery code normalization accepts spaces, dashes, underscores, and lowercase" {
+    assert normalize_recovery_code("k7m9-p2xq")? == "K7M9P2XQ"
+    assert normalize_recovery_code("  k7m9  p2xq\t")? == "K7M9P2XQ"
+    assert normalize_recovery_code("K7M9_P2XQ")? == "K7M9P2XQ"
+    assert normalize_recovery_code("k-7-m-9-p-2-x-q")? == "K7M9P2XQ"
+
+    let cfg4 = RecoveryConfig { groups: 4, group_len: 4 }
+    assert format_recovery_code("k7m9 p2xq r4tw 8n5v", cfg4)? == "K7M9-P2XQ-R4TW-8N5V"
+}
+
+test "recovery code hashing, salt isolation, hex persistence, and constant-time consume" {
+    let entropy: [u8; 15] = [
+        0x10, 0x20, 0x30, 0x40, 0x50,
+        0x60, 0x70, 0x80, 0x90, 0xa0,
+        0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+    ]
+    let cfg = RecoveryConfig.default()
+    let salt = b"account:alice"
+    let (codes, hashes) = generate_recovery_set(entropy, 3, cfg, salt)?
+    assert codes.len() == 3 && hashes.len() == 3
+
+    // Hex round-trip and redacted Show
+    let hex = hashes[0].to_hex()
+    assert hex.len() == 64
+    let restored = RecoveryCodeHash.from_hex(hex)?
+    assert restored == hashes[0]
+    assert restored.to_bytes() == hashes[0].to_bytes()
+    assert RecoveryCodeHash.from_bytes(hashes[0].to_bytes()) == hashes[0]
+    let shown = std.text.show(hashes[0])
+    assert shown.contains("<REDACTED>") && !shown.contains(hex)
+
+    // Salt isolation: different salt produces different hash and fails verification
+    assert hashes[0].matches(codes[0], salt)
+    assert !hashes[0].matches(codes[0], b"account:bob")
+    assert !hashes[0].matches(codes[0], b"")
+
+    // Normalized user input matches stored hash
+    let spaced = "  ${codes[1]}  "
+    assert verify_recovery_code(spaced, hashes.view_of(), salt) == .Some(1)
+
+    // Consuming removes matched hash so replay fails
+    assert consume_recovery_code(spaced, mut hashes, salt)
+    assert hashes.len() == 2
+    assert !consume_recovery_code(codes[1], mut hashes, salt)
+
+    // Invalid syntax does not match or mutate hashes
+    assert !consume_recovery_code("0000-1111", mut hashes, salt)
+    assert hashes.len() == 2
+}
+
+test "recovery code rejects bad configs, insufficient entropy, invalid chars, and bad hashes" {
+    assert (try generate_recovery_codes(b"1234", 1)) is .Err(.InsufficientEntropy { required: 5, provided: 4 })
+    assert (try generate_recovery_codes(b"12345", 1, RecoveryConfig { groups: 0, group_len: 4 })) is .Err(.InvalidRecoveryConfig { .. })
+    assert (try generate_recovery_codes(b"12345", 1, RecoveryConfig { groups: 2, group_len: 0 })) is .Err(.InvalidRecoveryConfig { .. })
+    assert (try generate_recovery_codes(b"12345", 1, RecoveryConfig { groups: 10, group_len: 8 })) is .Err(.InvalidRecoveryConfig { .. })
+
+    // Ambiguous / disallowed characters rejected
+    for bad in ["", "   ---  ", "0000-2222", "1111-2222", "IIII-2222", "OOOO-2222", "K7M9!P2XQ"] {
+        assert (try normalize_recovery_code(bad)) is .Err(.InvalidRecoveryCode { .. })
+    }
+
+    // Wrong length for format_recovery_code
+    assert (try format_recovery_code("K7M9", RecoveryConfig.default())) is .Err(.InvalidRecoveryCode { .. })
+
+    // Invalid hex hashes
+    assert (try RecoveryCodeHash.from_hex("abcd")) is .Err(.InvalidHash { .. })
+    assert (try RecoveryCodeHash.from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")) is .Err(.InvalidHash { .. })
+}

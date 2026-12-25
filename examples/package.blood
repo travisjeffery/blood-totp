@@ -1,0 +1,12 @@
+/// Runnable examples for `blood-totp`.
+Package {
+    name: "blood-totp-examples"
+    version: "0.1.0"
+    src: "src"
+    entry: "totp_examples.main"
+    caps: [.Stdio]
+    test_caps: []
+    deps: [
+        Dep { name: "blood-totp", source: .Path { path: ".." }, caps: [] }
+    ]
+}

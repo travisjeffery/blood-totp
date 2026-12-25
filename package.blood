@@ -1,0 +1,10 @@
+/// `blood-totp`: pure-Blood TOTP/HOTP (RFC 6238/4226), RFC 4648 Base32,
+/// `otpauth://` URI codec, and hashed recovery codes. Zero `unsafe`, zero FFI, `caps: []`.
+Package {
+    name: "blood-totp"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

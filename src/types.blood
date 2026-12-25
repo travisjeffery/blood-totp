@@ -1,0 +1,280 @@
+/// Core types, configuration, and typed errors for `blood-totp`.
+///
+/// Built on Blood's `std.crypto` (pre-alpha, unaudited). Pure Blood: `caps: []`, zero `unsafe`.
+namespace totp
+
+/// Default number of decimal digits in an HOTP or TOTP code (RFC 4226 / RFC 6238).
+pub const DEFAULT_DIGITS: u8 = 6
+
+/// Minimum supported number of decimal digits per RFC 4226 §5.3.
+pub const MIN_DIGITS: u8 = 6
+
+/// Maximum supported number of decimal digits.
+pub const MAX_DIGITS: u8 = 8
+
+/// Default TOTP time step in seconds (RFC 6238 §4.1).
+pub const DEFAULT_PERIOD: u64 = 30
+
+/// Default TOTP Unix epoch offset `T0` in seconds (RFC 6238 §4.1).
+pub const DEFAULT_T0: u64 = 0
+
+/// Default TOTP verification window in steps (`+/- 1` step around the current counter).
+pub const DEFAULT_WINDOW: u64 = 1
+
+/// HMAC digest algorithm for HOTP (RFC 4226) and TOTP (RFC 6238).
+@derive(Copy, Eq, Hash, Ord, Show)
+pub enum Algorithm {
+    /// HMAC-SHA-1 (20-byte digest; default for RFC 4226/6238 and `otpauth://` URIs).
+    Sha1
+    /// HMAC-SHA-256 (32-byte digest; RFC 6238).
+    Sha256
+    /// HMAC-SHA-512 (64-byte digest; RFC 6238).
+    Sha512
+}
+
+/// Canonical uppercase `otpauth://` algorithm parameter name (`"SHA1"`, `"SHA256"`, `"SHA512"`).
+@inline
+pub fn Algorithm.as_str(alg: Algorithm) -> str {
+    match alg {
+        .Sha1 => "SHA1"
+        .Sha256 => "SHA256"
+        .Sha512 => "SHA512"
+    }
+}
+
+/// Parses an `otpauth://` algorithm name (`SHA1`, `SHA256`, `SHA512`, case-insensitive).
+pub fn Algorithm.parse(s: str) -> Algorithm fails { Error } {
+    let b: [u8] = s
+    if b.len() == 4 {
+        if ascii_upper(b[0]) == 'S' && ascii_upper(b[1]) == 'H' && ascii_upper(b[2]) == 'A' && b[3] == '1' {
+            return .Sha1
+        }
+    } else if b.len() == 6 {
+        if ascii_upper(b[0]) == 'S' && ascii_upper(b[1]) == 'H' && ascii_upper(b[2]) == 'A' {
+            if b[3] == '2' && b[4] == '5' && b[5] == '6' { return .Sha256 }
+            if b[3] == '5' && b[4] == '1' && b[5] == '2' { return .Sha512 }
+        }
+    }
+    fail .InvalidUri { reason: "unsupported algorithm '$s'" }
+}
+
+/// Digest length in bytes produced by HMAC with `alg`.
+@inline
+pub fn Algorithm.digest_len(alg: Algorithm) -> u64 {
+    match alg {
+        .Sha1 => 20
+        .Sha256 => 32
+        .Sha512 => 64
+    }
+}
+
+/// Typed recoverable errors returned by `totp` operations.
+@derive(Eq)
+pub enum Error {
+    /// Shared secret is empty.
+    EmptySecret
+    /// Digit count is outside the supported range `6..=8`.
+    InvalidDigits { digits: u8 }
+    /// TOTP time step `period` is zero.
+    InvalidPeriod { period: u64 }
+    /// Caller-supplied `unix_time` precedes epoch `t0`.
+    TimeBeforeEpoch { unix_time: u64, t0: u64 }
+    /// Base32 input is malformed at byte offset `at`.
+    InvalidBase32 { at: u64, reason: str }
+    /// `otpauth://` URI is structurally invalid or has invalid parameters.
+    InvalidUri { reason: str }
+    /// Recovery code configuration has zero groups, zero group length, or overflows limits.
+    InvalidRecoveryConfig { reason: str }
+    /// Caller supplied fewer random bytes than required for recovery code generation.
+    InsufficientEntropy { required: u64, provided: u64 }
+    /// Recovery code string is empty or contains invalid characters.
+    InvalidRecoveryCode { reason: str }
+    /// Serialized recovery code hash is not valid 64-character hex.
+    InvalidHash { reason: str }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut out: str) {
+        match e {
+            .EmptySecret => out.push("secret must not be empty")
+            .InvalidDigits { digits } => out.push("invalid digits $digits: expected 6..=8")
+            .InvalidPeriod { period } => out.push("invalid period $period: expected > 0")
+            .TimeBeforeEpoch { unix_time, t0 } => out.push("unix_time $unix_time precedes epoch t0 $t0")
+            .InvalidBase32 { at, reason } => out.push("invalid base32 at byte $at: $reason")
+            .InvalidUri { reason } => out.push("invalid otpauth URI: $reason")
+            .InvalidRecoveryConfig { reason } => out.push("invalid recovery config: $reason")
+            .InsufficientEntropy { required, provided } => {
+                out.push("insufficient entropy: need $required bytes, got $provided")
+            }
+            .InvalidRecoveryCode { reason } => out.push("invalid recovery code: $reason")
+            .InvalidHash { reason } => out.push("invalid recovery code hash: $reason")
+        }
+    }
+}
+
+/// Configuration for HOTP generation and verification (RFC 4226).
+@derive(Copy, Eq, Hash, Show)
+pub struct HotpConfig {
+    /// HMAC digest algorithm (default: `Algorithm.Sha1`).
+    pub algorithm: Algorithm = .Sha1
+    /// Number of decimal digits in generated codes (`6..=8`, default: `6`).
+    pub digits: u8 = 6
+}
+
+/// Default HOTP configuration (`SHA1`, 6 digits).
+@inline
+pub fn HotpConfig.default() -> HotpConfig {
+    HotpConfig {}
+}
+
+/// Returns a copy of `cfg` using `algorithm`.
+@inline
+pub fn HotpConfig.with_algorithm(cfg: HotpConfig, algorithm: Algorithm) -> HotpConfig {
+    HotpConfig { algorithm, ..cfg }
+}
+
+/// Returns a copy of `cfg` using `digits`.
+@inline
+pub fn HotpConfig.with_digits(cfg: HotpConfig, digits: u8) -> HotpConfig {
+    HotpConfig { digits, ..cfg }
+}
+
+/// Validates that `cfg` is well-formed (`digits` in `6..=8`).
+pub fn HotpConfig.validate(cfg: HotpConfig) fails { Error } {
+    validate_digits(cfg.digits)?
+}
+
+/// Configuration for TOTP generation and verification (RFC 6238).
+@derive(Copy, Eq, Hash, Show)
+pub struct TotpConfig {
+    /// HMAC digest algorithm (default: `Algorithm.Sha1`).
+    pub algorithm: Algorithm = .Sha1
+    /// Number of decimal digits in generated codes (`6..=8`, default: `6`).
+    pub digits: u8 = 6
+    /// Time step in seconds (must be `> 0`, default: `30`).
+    pub period: u64 = 30
+    /// Initial Unix timestamp epoch `T0` in seconds (default: `0`).
+    pub t0: u64 = 0
+}
+
+/// Default TOTP configuration (`SHA1`, 6 digits, 30s period, `T0 = 0`).
+@inline
+pub fn TotpConfig.default() -> TotpConfig {
+    TotpConfig {}
+}
+
+/// Returns a copy of `cfg` using `algorithm`.
+@inline
+pub fn TotpConfig.with_algorithm(cfg: TotpConfig, algorithm: Algorithm) -> TotpConfig {
+    TotpConfig { algorithm, ..cfg }
+}
+
+/// Returns a copy of `cfg` using `digits`.
+@inline
+pub fn TotpConfig.with_digits(cfg: TotpConfig, digits: u8) -> TotpConfig {
+    TotpConfig { digits, ..cfg }
+}
+
+/// Returns a copy of `cfg` using `period` seconds.
+@inline
+pub fn TotpConfig.with_period(cfg: TotpConfig, period: u64) -> TotpConfig {
+    TotpConfig { period, ..cfg }
+}
+
+/// Returns a copy of `cfg` using epoch offset `t0`.
+@inline
+pub fn TotpConfig.with_t0(cfg: TotpConfig, t0: u64) -> TotpConfig {
+    TotpConfig { t0, ..cfg }
+}
+
+/// Validates that `cfg` is well-formed (`digits` in `6..=8`, `period > 0`).
+pub fn TotpConfig.validate(cfg: TotpConfig) fails { Error } {
+    validate_digits(cfg.digits)?
+    if cfg.period == 0 {
+        fail .InvalidPeriod { period: 0 }
+    }
+}
+
+/// Projects `cfg` to its underlying [[HotpConfig]].
+@inline
+pub fn TotpConfig.hotp_config(cfg: TotpConfig) -> HotpConfig {
+    HotpConfig { algorithm: cfg.algorithm, digits: cfg.digits }
+}
+
+/// Options for TOTP verification with skew window and optional monotonic replay protection.
+@derive(Copy, Eq, Hash, Show)
+pub struct VerifyOptions {
+    /// Allowed clock skew in time steps on each side of the current step (`+/- window`, default `1`).
+    pub window: u64 = 1
+    /// Last accepted time-step counter for monotonic replay protection (RFC 6238 §5.2).
+    /// When `.Some(last)`, any matching step `<= last` returns [[Verification.Replayed]].
+    pub last_used_step: Option<u64> = .None
+}
+
+/// Default verification options (`window: 1`, no `last_used_step`).
+@inline
+pub fn VerifyOptions.default() -> VerifyOptions {
+    VerifyOptions {}
+}
+
+/// Returns a copy of `opts` with skew window `window`.
+@inline
+pub fn VerifyOptions.with_window(opts: VerifyOptions, window: u64) -> VerifyOptions {
+    VerifyOptions { window, ..opts }
+}
+
+/// Returns a copy of `opts` rejecting any matching step `<= step`.
+@inline
+pub fn VerifyOptions.with_last_used_step(opts: VerifyOptions, step: u64) -> VerifyOptions {
+    VerifyOptions { last_used_step: .Some(step), ..opts }
+}
+
+/// Outcome of verifying a TOTP code against a time window and optional replay guard.
+@derive(Copy, Eq, Hash, Show)
+pub enum Verification {
+    /// Code matched time-step counter `step` and passed replay checks.
+    /// Persist `step` as the new `last_used_step` (or mark it used) to prevent replay.
+    Valid { step: u64 }
+    /// Code did not match any step in the allowed window (or was syntactically invalid).
+    Invalid
+    /// Code matched time-step counter `step`, which was rejected as already used.
+    Replayed { step: u64 }
+}
+
+/// Whether `v` is [[Verification.Valid]].
+@inline
+pub fn Verification.is_valid(v: Verification) -> bool {
+    v is .Valid { .. }
+}
+
+/// Returns the accepted time-step counter if `v` is [[Verification.Valid]], otherwise `.None`.
+@inline
+pub fn Verification.step(v: Verification) -> Option<u64> {
+    match v {
+        .Valid { step } => .Some(step)
+        .Invalid => .None
+        .Replayed { .. } => .None
+    }
+}
+
+/// Uppercases an ASCII lowercase letter, leaving all other bytes unchanged.
+@inline
+priv fn ascii_upper(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+/// Validates that `digits` is in `6..=8`.
+@inline
+priv fn validate_digits(digits: u8) fails { Error } {
+    if digits < MIN_DIGITS || digits > MAX_DIGITS {
+        fail .InvalidDigits { digits }
+    }
+}
+
+/// Validates that `secret` is non-empty.
+@inline
+priv fn validate_secret(secret: [u8]) fails { Error } {
+    if secret.len() == 0 {
+        fail .EmptySecret
+    }
+}

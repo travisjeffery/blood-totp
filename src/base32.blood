@@ -1,0 +1,59 @@
+/// RFC 4648 Base32 secret encoding and decoding (unpadded and padded tolerated).
+namespace totp
+
+/// Encodes `bytes` using the standard RFC 4648 Base32 alphabet (`A-Z`, `2-7`) without `=` padding.
+///
+/// Unpadded uppercase Base32 is the canonical secret representation for `otpauth://` URIs.
+pub fn encode_base32(bytes: [u8]) -> str {
+    std.enc.base32_str(bytes, .StandardNoPad)
+}
+
+/// Encodes `bytes` using the standard RFC 4648 Base32 alphabet (`A-Z`, `2-7`) with `=` padding.
+pub fn encode_base32_padded(bytes: [u8]) -> str {
+    std.enc.base32_str(bytes, .Standard)
+}
+
+/// Decodes an RFC 4648 Base32 string into raw bytes.
+///
+/// Accepts uppercase or lowercase `A-Z`/`a-z` and `2-7`, and tolerates both unpadded input and
+/// canonical `=`-padded input. Rejects invalid characters, whitespace, invalid lengths, misplaced
+/// or malformed padding, and non-zero unused trailing bits (RFC 4648 §3.5).
+pub fn decode_base32(input: str) -> Vec<u8> fails { Error } {
+    let raw: [u8] = input
+    let n = raw.len()
+    if n == 0 { return [] }
+
+    // Normalize lowercase ASCII to uppercase in a scratch buffer wiped before returning.
+    let norm = std.bytes.Bytes.with_capacity(n)
+    defer wipe_bytes(mut norm)
+
+    let has_pad = false
+    for i in 0..n {
+        let b = raw[i]
+        if b == '=' {
+            has_pad = true
+            norm.push_byte('=')
+        } else {
+            norm.push_byte(ascii_upper(b))
+        }
+    }
+
+    let alphabet: std.enc.Base32 = if has_pad { .Standard } else { .StandardNoPad }
+    let decoded = try {
+        std.enc.base32_decode_vec(norm.view_of(), alphabet)?
+    } catch {
+        std.Malformed { at } => {
+            fail .InvalidBase32 { at, reason: "malformed RFC 4648 base32 input" }
+        }
+    }
+    decoded
+}
+
+/// Overwrites all active bytes in `b` using DSE-proof volatile zeroing.
+priv fn wipe_bytes(mut b: std.bytes.Bytes) {
+    let n = b.len()
+    if n > 0 {
+        let s = b.slice_mut(0, n)
+        std.mem.volatile_zero(mut s)
+    }
+}

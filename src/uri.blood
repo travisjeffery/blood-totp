@@ -1,0 +1,406 @@
+/// `otpauth://` Key URI codec (TOTP and HOTP formatting and strict parsing).
+namespace totp
+
+/// OTP type and type-specific parameter carried by an `otpauth://` URI.
+@derive(Copy, Eq, Hash, Show)
+pub enum OtpKind {
+    /// Time-based OTP (`otpauth://totp/...`) with time step `period` seconds (default `30`).
+    Totp { period: u64 = 30 }
+    /// Counter-based OTP (`otpauth://hotp/...`) with initial `counter`.
+    Hotp { counter: u64 }
+}
+
+/// Structured representation of an `otpauth://` provisioning URI.
+///
+/// `std.Show` redacts `secret` so credentials are not printed accidentally.
+@derive(Eq)
+pub struct OtpAuthUri {
+    /// Whether this URI provisions TOTP (with `period`) or HOTP (with `counter`).
+    pub kind: OtpKind
+    /// Account identifier (for example, `"alice@example.com"`). Must be non-empty.
+    pub account: str
+    /// Optional provider or service name (for example, `"Acme"`). When `.Some`, must be non-empty.
+    pub issuer: Option<str> = .None
+    /// Raw shared secret bytes. Must be non-empty.
+    pub secret: Vec<u8>
+    /// HMAC digest algorithm (default: `Algorithm.Sha1`).
+    pub algorithm: Algorithm = .Sha1
+    /// Number of OTP digits (`6..=8`, default: `6`).
+    pub digits: u8 = 6
+}
+
+impl std.Show for OtpAuthUri {
+    fn show(u: Self, mut out: str) {
+        out.push("OtpAuthUri { kind: ${u.kind}, account: \"${u.account}\", issuer: ")
+        match u.issuer {
+            .Some(iss) => out.push(".Some(\"$iss\")")
+            .None => out.push(".None")
+        }
+        out.push(", secret: <REDACTED>, algorithm: ${u.algorithm}, digits: ${u.digits} }")
+    }
+}
+
+/// Builds a TOTP [[OtpAuthUri]] from `account`, `secret`, optional `issuer`, and `config`.
+///
+/// Note: the standard `otpauth://` Key URI Format has no parameter for custom `t0` offsets;
+/// `config.algorithm`, `config.digits`, and `config.period` are encoded.
+pub fn OtpAuthUri.totp(
+    account: str,
+    move secret: Vec<u8>,
+    issuer: Option<str> = .None,
+    config: TotpConfig = TotpConfig.default(),
+) -> OtpAuthUri {
+    OtpAuthUri {
+        kind: .Totp { period: config.period },
+        account: account.clone(),
+        issuer: issuer.clone(),
+        secret,
+        algorithm: config.algorithm,
+        digits: config.digits,
+    }
+}
+
+/// Builds an HOTP [[OtpAuthUri]] from `account`, `secret`, `counter`, optional `issuer`, and `config`.
+pub fn OtpAuthUri.hotp(
+    account: str,
+    move secret: Vec<u8>,
+    counter: u64,
+    issuer: Option<str> = .None,
+    config: HotpConfig = HotpConfig.default(),
+) -> OtpAuthUri {
+    OtpAuthUri {
+        kind: .Hotp { counter },
+        account: account.clone(),
+        issuer: issuer.clone(),
+        secret,
+        algorithm: config.algorithm,
+        digits: config.digits,
+    }
+}
+
+/// Extracts a [[TotpConfig]] when `uri.kind` is [[OtpKind.Totp]], or `.None` for HOTP URIs.
+pub fn OtpAuthUri.totp_config(uri: OtpAuthUri) -> Option<TotpConfig> {
+    match uri.kind {
+        .Totp { period } => .Some(TotpConfig {
+            algorithm: uri.algorithm,
+            digits: uri.digits,
+            period,
+            t0: DEFAULT_T0,
+        })
+        .Hotp { .. } => .None
+    }
+}
+
+/// Extracts the [[HotpConfig]] (`algorithm` and `digits`) from `uri`.
+@inline
+pub fn OtpAuthUri.hotp_config(uri: OtpAuthUri) -> HotpConfig {
+    HotpConfig { algorithm: uri.algorithm, digits: uri.digits }
+}
+
+/// Formats `uri` as a canonical `otpauth://` provisioning URI.
+///
+/// Percent-encodes `issuer` and `account` as RFC 3986 URI components (`PercentSet.Component`) so
+/// special characters (including `:`, `/`, `?`, `#`, `&`, `%`, `+`, spaces, and UTF-8) round-trip
+/// losslessly through [[parse_uri]]. Encodes `secret` as unpadded uppercase RFC 4648 Base32.
+pub fn format_uri(uri: OtpAuthUri) -> str fails { Error } {
+    validate_secret(uri.secret)?
+    validate_digits(uri.digits)?
+    if uri.account.is_empty() {
+        fail .InvalidUri { reason: "account must not be empty" }
+    }
+    if uri.issuer is .Some(iss) {
+        if iss.is_empty() {
+            fail .InvalidUri { reason: "issuer must not be empty when present" }
+        }
+    }
+    match uri.kind {
+        .Totp { period } => {
+            if period == 0 {
+                fail .InvalidPeriod { period: 0 }
+            }
+        }
+        .Hotp { .. } => ()
+    }
+
+    let out = std.text.with_capacity(96)
+    match uri.kind {
+        .Totp { .. } => out.push("otpauth://totp/")
+        .Hotp { .. } => out.push("otpauth://hotp/")
+    }
+
+    if uri.issuer is .Some(iss) {
+        std.enc.push_percent(mut out, iss, .Component)
+        out.push(":")
+    }
+    std.enc.push_percent(mut out, uri.account, .Component)
+
+    out.push("?secret=")
+    out.push(encode_base32(uri.secret))
+
+    if uri.issuer is .Some(iss) {
+        out.push("&issuer=")
+        std.enc.push_percent(mut out, iss, .Component)
+    }
+
+    out.push("&algorithm=")
+    out.push(uri.algorithm.as_str())
+    out.push("&digits=")
+    std.text.push_u64(mut out, uri.digits.to_u64())
+
+    match uri.kind {
+        .Totp { period } => {
+            out.push("&period=")
+            std.text.push_u64(mut out, period)
+        }
+        .Hotp { counter } => {
+            out.push("&counter=")
+            std.text.push_u64(mut out, counter)
+        }
+    }
+    out
+}
+
+/// Parses an `otpauth://` provisioning URI into a validated [[OtpAuthUri]].
+///
+/// Validates the `otpauth://` scheme, `totp`/`hotp` host, percent-encoding of label and query
+/// parameters (treating `+` literally per RFC 3986), required `secret` (RFC 4648 Base32, padded
+/// or unpadded), optional `issuer` (verifying consistency with any label prefix), `algorithm`
+/// (default `SHA1`), `digits` (`6..=8`, default `6`), `period` (TOTP only, default `30`), and
+/// required `counter` (HOTP only). Rejects duplicate known parameters and fragments.
+pub fn parse_uri(input: str) -> OtpAuthUri fails { Error } {
+    let raw: [u8] = input
+    if raw.len() == 0 {
+        fail .InvalidUri { reason: "URI is empty" }
+    }
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail .InvalidUri { reason: "URI contains ASCII control character" }
+        }
+        if b == '#' {
+            fail .InvalidUri { reason: "URI fragments are not allowed" }
+        }
+    }
+
+    let scheme = "otpauth://"
+    if !input.starts_with(scheme) {
+        fail .InvalidUri { reason: "URI must start with otpauth://" }
+    }
+
+    let after_scheme = scheme.len()
+    let slash_pos = raw.find_byte(after_scheme, raw.len(), '/')
+    if slash_pos >= raw.len() {
+        fail .InvalidUri { reason: "missing label path after OTP type" }
+    }
+
+    let kind_str: view str = input[after_scheme..slash_pos]
+    let is_totp: bool = if kind_str == "totp" {
+        true
+    } else if kind_str == "hotp" {
+        false
+    } else {
+        fail .InvalidUri { reason: "unsupported OTP type '$kind_str': expected 'totp' or 'hotp'" }
+    }
+
+    let label_start = slash_pos + 1
+    let q_pos = raw.find_byte(label_start, raw.len(), '?')
+    if q_pos >= raw.len() {
+        fail .InvalidUri { reason: "missing query parameters (secret is required)" }
+    }
+    if q_pos == label_start {
+        fail .InvalidUri { reason: "label must not be empty" }
+    }
+
+    let raw_label: view str = input[label_start..q_pos]
+    let raw_query: view str = input[(q_pos + 1)..raw.len()]
+    if raw_query.is_empty() {
+        fail .InvalidUri { reason: "query string must not be empty" }
+    }
+
+    // Parse query parameters first so `query_issuer` is available when interpreting `%3A` labels.
+    let secret: Vec<u8> = []
+    let seen_secret = false
+    let query_issuer: Option<str> = .None
+    let seen_issuer = false
+    let algorithm: Algorithm = .Sha1
+    let seen_algorithm = false
+    let digits: u8 = DEFAULT_DIGITS
+    let seen_digits = false
+    let period: u64 = DEFAULT_PERIOD
+    let seen_period = false
+    let counter: u64 = 0
+    let seen_counter = false
+
+    let qb: [u8] = raw_query
+    let pos: u64 = 0
+    while pos <= qb.len() {
+        let amp = qb.find_byte(pos, qb.len(), '&')
+        if amp == pos {
+            fail .InvalidUri { reason: "empty query parameter" }
+        }
+        let eq = qb.find_byte(pos, amp, '=')
+        if eq >= amp || eq == pos {
+            fail .InvalidUri { reason: "malformed query parameter (expected key=value)" }
+        }
+
+        let key = percent_decode_utf8(qb[pos..eq])?
+        let val = percent_decode_utf8(qb[(eq + 1)..amp])?
+
+        if key == "secret" {
+            if seen_secret { fail .InvalidUri { reason: "duplicate 'secret' parameter" } }
+            seen_secret = true
+            let decoded = decode_base32(val)?
+            if decoded.len() == 0 {
+                fail .InvalidUri { reason: "secret must not be empty" }
+            }
+            secret = decoded
+        } else if key == "issuer" {
+            if seen_issuer { fail .InvalidUri { reason: "duplicate 'issuer' parameter" } }
+            seen_issuer = true
+            if val.is_empty() {
+                fail .InvalidUri { reason: "issuer parameter must not be empty" }
+            }
+            query_issuer = .Some(val)
+        } else if key == "algorithm" {
+            if seen_algorithm { fail .InvalidUri { reason: "duplicate 'algorithm' parameter" } }
+            seen_algorithm = true
+            algorithm = Algorithm.parse(val)?
+        } else if key == "digits" {
+            if seen_digits { fail .InvalidUri { reason: "duplicate 'digits' parameter" } }
+            seen_digits = true
+            let d64 = parse_strict_u64(val, "digits")?
+            if d64 < MIN_DIGITS.to_u64() || d64 > MAX_DIGITS.to_u64() {
+                fail .InvalidDigits { digits: if d64 > 255 { 255u8 } else { d64.to_u8() } }
+            }
+            digits = d64.to_u8()
+        } else if key == "period" {
+            if !is_totp {
+                fail .InvalidUri { reason: "'period' parameter is only valid for totp URIs" }
+            }
+            if seen_period { fail .InvalidUri { reason: "duplicate 'period' parameter" } }
+            seen_period = true
+            let p = parse_strict_u64(val, "period")?
+            if p == 0 {
+                fail .InvalidPeriod { period: 0 }
+            }
+            period = p
+        } else if key == "counter" {
+            if is_totp {
+                fail .InvalidUri { reason: "'counter' parameter is only valid for hotp URIs" }
+            }
+            if seen_counter { fail .InvalidUri { reason: "duplicate 'counter' parameter" } }
+            seen_counter = true
+            counter = parse_strict_u64(val, "counter")?
+        }
+
+        if amp >= qb.len() { break }
+        if amp + 1 == qb.len() {
+            fail .InvalidUri { reason: "trailing '&' in query string" }
+        }
+        pos = amp + 1
+    }
+
+    if !seen_secret {
+        fail .InvalidUri { reason: "missing required 'secret' parameter" }
+    }
+    if !is_totp && !seen_counter {
+        fail .InvalidUri { reason: "missing required 'counter' parameter for hotp URI" }
+    }
+
+    // Parse label: either `issuer:account` (literal `:` separator) or `%3A`-separated prefix
+    // matching `query_issuer`, or a bare `account`.
+    let lb: [u8] = raw_label
+    let colon = lb.find_byte(0, lb.len(), ':')
+    let account: str = ""
+    let issuer: Option<str> = .None
+
+    if colon < lb.len() {
+        let label_issuer = percent_decode_utf8(lb[0..colon])?
+        let label_account = percent_decode_utf8(lb[(colon + 1)..lb.len()])?
+        if label_issuer.is_empty() {
+            fail .InvalidUri { reason: "label issuer prefix before ':' must not be empty" }
+        }
+        if label_account.is_empty() {
+            fail .InvalidUri { reason: "label account after ':' must not be empty" }
+        }
+        if query_issuer is .Some(qi) {
+            if qi != label_issuer {
+                fail .InvalidUri { reason: "issuer mismatch between label ('$label_issuer') and query ('$qi')" }
+            }
+        }
+        issuer = .Some(label_issuer)
+        account = label_account
+    } else {
+        let decoded_label = percent_decode_utf8(lb)?
+        if decoded_label.is_empty() {
+            fail .InvalidUri { reason: "label must not be empty" }
+        }
+        let split_done = false
+        if query_issuer is .Some(qi) {
+            let prefix = "$qi:"
+            if decoded_label.starts_with(prefix) {
+                let tail: view str = decoded_label[prefix.len()..decoded_label.len()]
+                if tail.is_empty() {
+                    fail .InvalidUri { reason: "label account after issuer prefix must not be empty" }
+                }
+                issuer = .Some(qi.clone())
+                account = tail.to_owned()
+                split_done = true
+            }
+        }
+        if !split_done {
+            issuer = query_issuer
+            account = decoded_label
+        }
+    }
+
+    let kind: OtpKind = if is_totp {
+        .Totp { period }
+    } else {
+        .Hotp { counter }
+    }
+
+    OtpAuthUri {
+        kind,
+        account,
+        issuer,
+        secret,
+        algorithm,
+        digits,
+    }
+}
+
+/// Strictly percent-decodes `raw` (RFC 3986; `+` stays literal `+`) and validates UTF-8.
+priv fn percent_decode_utf8(raw: [u8]) -> str fails { Error } {
+    let bytes = try {
+        std.enc.percent_decode_bytes(raw)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUri { reason: "malformed percent-encoding at offset $at" }
+    }
+    let text = try {
+        std.text.from_utf8(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUri { reason: "invalid UTF-8 in percent-decoded field at byte $at" }
+    }
+    text
+}
+
+/// Strictly parses an unsigned decimal `u64` (ASCII digits only, no sign or whitespace).
+priv fn parse_strict_u64(s: str, field: str) -> u64 fails { Error } {
+    let b: [u8] = s
+    if b.len() == 0 {
+        fail .InvalidUri { reason: "empty integer for '$field'" }
+    }
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' {
+            fail .InvalidUri { reason: "invalid integer '$s' for '$field'" }
+        }
+    }
+    let v = try {
+        std.num.parse_u64(s)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUri { reason: "invalid integer '$s' for '$field'" }
+        std.Overflow {} => fail .InvalidUri { reason: "integer overflow '$s' for '$field'" }
+    }
+    v
+}

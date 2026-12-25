@@ -1,0 +1,164 @@
+/// Unit and edge-case tests for the `otpauth://` URI codec.
+namespace totp
+
+test "parse and format canonical TOTP otpauth URI" {
+    let raw = "otpauth://totp/Example:alice%40google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example&algorithm=SHA1&digits=6&period=30"
+    let uri = parse_uri(raw)?
+    assert uri.kind == .Totp { period: 30 }
+    assert uri.issuer == .Some("Example")
+    assert uri.account == "alice@google.com"
+    assert uri.secret == decode_base32("JBSWY3DPEHPK3PXP")?
+    assert uri.algorithm == .Sha1
+    assert uri.digits == 6
+    assert uri.totp_config() == .Some(TotpConfig.default())
+    assert uri.hotp_config() == HotpConfig.default()
+
+    let formatted = format_uri(uri)?
+    assert formatted == raw
+    assert parse_uri(formatted)? == uri
+}
+
+test "parse and format HOTP otpauth URI with counter and SHA256" {
+    let secret: Vec<u8> = b"12345678901234567890"
+    let cfg = HotpConfig.default().with_algorithm(.Sha256).with_digits(8)
+    let uri = OtpAuthUri.hotp("ops+prod@example.com", secret.clone(), 42, .Some("Acme Corp"), cfg)
+    assert uri.totp_config() == .None
+
+    let encoded = format_uri(uri)?
+    assert encoded.starts_with("otpauth://hotp/Acme%20Corp:ops%2Bprod%40example.com?")
+    assert encoded.contains("&algorithm=SHA256")
+    assert encoded.contains("&digits=8")
+    assert encoded.contains("&counter=42")
+
+    let parsed = parse_uri(encoded)?
+    assert parsed == uri
+}
+
+test "parse handles defaults, lowercase algorithm, percent-encoded colon, and unknown params" {
+    // Minimal TOTP URI with defaults (SHA1, 6 digits, 30s period), no issuer
+    let minimal = parse_uri("otpauth://totp/alice@example.com?secret=GEZDGNBVGY3TQOJQ")?
+    assert minimal.kind == .Totp { period: 30 }
+    assert minimal.issuer == .None
+    assert minimal.account == "alice@example.com"
+    assert minimal.algorithm == .Sha1
+    assert minimal.digits == 6
+
+    // Percent-encoded separator `%3A` matching query issuer, lowercase algorithm, padded secret, extra param
+    let ext = parse_uri(
+        "otpauth://totp/ACME%20Co%3Ajohn%2B1%40example.com?secret=mzxw6ytboi======&issuer=ACME%20Co&algorithm=sha512&digits=7&period=60&image=https%3A%2F%2Fexample.com%2Flogo.png"
+    )?
+    assert ext.secret == std.bytes.of_str("foobar")
+    assert ext.kind == .Totp { period: 60 }
+    assert ext.issuer == .Some("ACME Co")
+    assert ext.account == "john+1@example.com"
+    assert ext.algorithm == .Sha512
+    assert ext.digits == 7
+
+    // Issuer only in label prefix (omitted in query)
+    let label_only = parse_uri("otpauth://totp/GitHub:octocat?secret=GEZDGNBVGY3TQOJQ")?
+    assert label_only.issuer == .Some("GitHub")
+    assert label_only.account == "octocat"
+
+    // Issuer only in query (omitted in label)
+    let query_only = parse_uri("otpauth://totp/octocat?secret=GEZDGNBVGY3TQOJQ&issuer=GitHub")?
+    assert query_only.issuer == .Some("GitHub")
+    assert query_only.account == "octocat"
+}
+
+test "format and parse preserve colons, plus signs, slashes, and UTF-8" {
+    let secret: Vec<u8> = b"super-secret-bytes!!"
+    let uri = OtpAuthUri {
+        kind: .Totp { period: 45 },
+        account: "team:alice+1/dev?x=1&y=2",
+        issuer: .Some("Org:Name & Co"),
+        secret,
+        algorithm: .Sha256,
+        digits: 8,
+    }
+    let formatted = format_uri(uri)?
+    let round_tripped = parse_uri(formatted)?
+    assert round_tripped == uri
+
+    // Account with colon and no issuer must not split into issuer on parse
+    let no_iss = OtpAuthUri {
+        kind: .Totp { period: 30 },
+        account: "prefix:suffix",
+        issuer: .None,
+        secret: b"1234567890",
+        algorithm: .Sha1,
+        digits: 6,
+    }
+    assert parse_uri(format_uri(no_iss)?)? == no_iss
+
+    // Show redacts secret
+    let shown = std.text.show(uri)
+    assert shown.contains("<REDACTED>")
+    assert !shown.contains("super-secret")
+}
+
+test "parse_uri rejects malformed URIs, missing fields, duplicates, and issuer mismatches" {
+    let bad_uris: Vec<str> = [
+        "",
+        "https://totp/alice?secret=GEZDGNBVGY3TQOJQ",
+        "otpauth://unknown/alice?secret=GEZDGNBVGY3TQOJQ",
+        "otpauth://totp",
+        "otpauth://totp/",
+        "otpauth://totp/alice",
+        "otpauth://totp/alice?",
+        "otpauth://totp/?secret=GEZDGNBVGY3TQOJQ",
+        // Missing secret
+        "otpauth://totp/alice?issuer=Acme",
+        // Empty secret
+        "otpauth://totp/alice?secret=",
+        // Malformed Base32 secret
+        "otpauth://totp/alice?secret=NOT!BASE32",
+        // HOTP missing counter
+        "otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ",
+        // HOTP with period (TOTP-only)
+        "otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ&counter=0&period=30",
+        // TOTP with counter (HOTP-only)
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&counter=0",
+        // Issuer mismatch between label and query
+        "otpauth://totp/Acme:alice?secret=GEZDGNBVGY3TQOJQ&issuer=Evil",
+        // Empty issuer prefix or empty account after colon
+        "otpauth://totp/:alice?secret=GEZDGNBVGY3TQOJQ",
+        "otpauth://totp/Acme:?secret=GEZDGNBVGY3TQOJQ",
+        // Duplicate parameters
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&secret=GEZDGNBVGY3TQOJQ",
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&digits=6&digits=8",
+        // Invalid algorithm, digits, period, counter
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&algorithm=MD5",
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&digits=5",
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&digits=9",
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&period=0",
+        "otpauth://hotp/alice?secret=GEZDGNBVGY3TQOJQ&counter=-1",
+        // Malformed percent encoding, fragments, trailing ampersand, control chars
+        "otpauth://totp/alice%ZZ?secret=GEZDGNBVGY3TQOJQ",
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ#frag",
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&",
+        "otpauth://totp/alice?secret=GEZDGNBVGY3TQOJQ&&digits=6",
+        "otpauth://totp/alice\n?secret=GEZDGNBVGY3TQOJQ",
+    ]
+
+    for bad in bad_uris {
+        let res = try parse_uri(bad)
+        assert res.is_err()
+    }
+}
+
+test "format_uri rejects invalid OtpAuthUri fields" {
+    let empty_sec = OtpAuthUri.totp("alice", [])
+    assert (try format_uri(empty_sec)) is .Err(.EmptySecret)
+
+    let empty_acct = OtpAuthUri.totp("", b"1234567890")
+    assert (try format_uri(empty_acct)) is .Err(.InvalidUri { .. })
+
+    let empty_iss = OtpAuthUri.totp("alice", b"1234567890", .Some(""))
+    assert (try format_uri(empty_iss)) is .Err(.InvalidUri { .. })
+
+    let zero_period = OtpAuthUri.totp("alice", b"1234567890", .None, TotpConfig.default().with_period(0))
+    assert (try format_uri(zero_period)) is .Err(.InvalidPeriod { period: 0 })
+
+    let bad_digits = OtpAuthUri.totp("alice", b"1234567890", .None, TotpConfig.default().with_digits(9))
+    assert (try format_uri(bad_digits)) is .Err(.InvalidDigits { digits: 9 })
+}

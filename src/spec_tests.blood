@@ -1,0 +1,528 @@
+/// Property tests (`verify.property`) and exhaustive model-checking / conformance / mutation-gate
+/// specifications (`verify.spec`) for `blood-totp`.
+namespace totp
+
+// ============================================================================
+// Property Tests (verify.property)
+// ============================================================================
+
+test "property: base32 unpadded and padded round-trip for arbitrary bytes" {
+    verify.property(seed: 101, trials: 250) { mut t =>
+        let raw = t.bytes(64)
+        let unpadded = encode_base32(raw)
+        let padded = encode_base32_padded(raw)
+        let dec_unpadded = (try decode_base32(unpadded)).ok() ?? return false
+        let dec_padded = (try decode_base32(padded)).ok() ?? return false
+        dec_unpadded == raw && dec_padded == raw
+    }
+}
+
+test "property: otpauth URI format and parse round-trip for TOTP and HOTP" {
+    verify.property(seed: 202, trials: 250) { mut t =>
+        let is_totp = t.bool()
+        let alg_idx = t.pick(3)
+        let alg: Algorithm = if alg_idx == 0 { .Sha1 } else if alg_idx == 1 { .Sha256 } else { .Sha512 }
+        let digits = (6 + t.pick(3)).to_u8()
+
+        // Generate non-empty secret (1..=32 bytes)
+        let sec_len = 1 + t.pick(32)
+        let secret = Vec.with_capacity<u8>(sec_len)
+        for _ in 0..sec_len {
+            secret.push(t.draw<u8>())
+        }
+
+        // Generate non-empty account and optional non-empty issuer with special URI characters
+        let account = draw_uri_text(mut t)
+        let has_issuer = t.bool()
+        let issuer: Option<str> = if has_issuer { .Some(draw_uri_text(mut t)) } else { .None }
+
+        let kind: OtpKind = if is_totp {
+            .Totp { period: 1 + t.pick(300) }
+        } else {
+            .Hotp { counter: t.draw<u64>() }
+        }
+
+        let uri = OtpAuthUri {
+            kind,
+            account,
+            issuer,
+            secret,
+            algorithm: alg,
+            digits,
+        }
+
+        let formatted = (try format_uri(uri)).ok() ?? return false
+        let parsed = (try parse_uri(formatted)).ok() ?? return false
+        parsed == uri
+    }
+}
+
+test "property: recovery code normalization, formatting, and hash verification" {
+    verify.property(seed: 303, trials: 200) { mut t =>
+        let groups = 1 + t.pick(4)
+        let group_len = 2 + t.pick(5)
+        let cfg = RecoveryConfig { groups, group_len }
+        let need = cfg.bytes_per_code()
+        let entropy = Vec.with_capacity<u8>(need)
+        for _ in 0..need {
+            entropy.push(t.draw<u8>())
+        }
+        let salt = t.bytes(16)
+
+        let (codes, hashes) = (try generate_recovery_set(entropy, 1, cfg, salt)).ok() ?? return false
+        let code = codes[0].clone()
+        let hash = hashes[0]
+
+        // Format and normalize idempotence
+        let norm1 = (try normalize_recovery_code(code)).ok() ?? return false
+        let norm2 = (try normalize_recovery_code(norm1)).ok() ?? return false
+        let reformatted = (try format_recovery_code(norm1, cfg)).ok() ?? return false
+        if norm1 != norm2 || reformatted != code { return false }
+
+        // Lowercase + spaces/underscores still match stored hash
+        let messy = mess_up_recovery_input(mut t, code)
+        if !hash.matches(messy, salt) { return false }
+
+        // Hex round-trip matches original hash
+        let rt_hash = (try RecoveryCodeHash.from_hex(hash.to_hex())).ok() ?? return false
+        rt_hash == hash
+    }
+}
+
+test "property: HOTP and TOTP codes match expected digit count, ASCII digits, and window bounds" {
+    verify.property(seed: 404, trials: 150) { mut t =>
+        let sec_len = 1 + t.pick(32)
+        let secret = Vec.with_capacity<u8>(sec_len)
+        for _ in 0..sec_len { secret.push(t.draw<u8>()) }
+
+        let alg_idx = t.pick(3)
+        let alg: Algorithm = if alg_idx == 0 { .Sha1 } else if alg_idx == 1 { .Sha256 } else { .Sha512 }
+        let digits = (6 + t.pick(3)).to_u8()
+        let period = 1 + t.pick(120)
+        let step = 10 + t.pick(10_000)
+        let unix_time = step * period + t.pick(period)
+        let window = t.pick(3)
+
+        let cfg = TotpConfig { algorithm: alg, digits, period, t0: 0 }
+        let code = (try totp(secret, unix_time, cfg)).ok() ?? return false
+        if code.len() != digits.to_u64() { return false }
+        let cb: [u8] = code
+        for i in 0..cb.len() {
+            if cb[i] < '0' || cb[i] > '9' { return false }
+        }
+
+        // Exact step always verifies with window=0
+        let v0 = (try verify_totp(secret, code, unix_time, cfg, VerifyOptions.default().with_window(0))).ok() ?? return false
+        if v0.step() != .Some(step) { return false }
+
+        // Step at `step - window` verifies at `unix_time` with `window`
+        let past_step = step - window
+        let past_code = (try hotp(secret, past_step, cfg.hotp_config())).ok() ?? return false
+        let vp = (try verify_totp(secret, past_code, unix_time, cfg, VerifyOptions.default().with_window(window))).ok() ?? return false
+        vp.is_valid()
+    }
+}
+
+/// Draws a non-empty string mixing ASCII letters, digits, UTF-8, and URI-reserved delimiters.
+priv fn draw_uri_text(mut t: std.Tape) -> str {
+    let pool: [str; 16] = [
+        "a", "Z", "0", "@", ":", "/", "?", "&", "=", "+", "%", " ", "-", "_", ".", "é",
+    ]
+    let len = 1 + t.pick(12)
+    let out = std.text.with_capacity(len * 2)
+    for _ in 0..len {
+        out.push(pool[t.pick(16)])
+    }
+    out
+}
+
+/// Randomly lowercases characters and injects spaces/dashes/underscores into a recovery code.
+priv fn mess_up_recovery_input(mut t: std.Tape, code: str) -> str {
+    let raw: [u8] = code
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2 + 2)
+    if t.bool() { out.push_byte(' ') }
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '-' {
+            let sep = t.pick(4)
+            if sep == 0 { out.push_byte(' ') }
+            else if sep == 1 { out.push_byte('_') }
+            else if sep == 2 { out.push_byte('-') }
+        } else if b >= 'A' && b <= 'Z' && t.bool() {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    if t.bool() { out.push_byte('\t') }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Exhaustive Model Checking & SUT Conformance: TOTP Monotonic Replay Guard
+// ============================================================================
+
+/// Abstract state for the TOTP monotonic replay-protection state machine.
+@derive(Copy, Eq, Hash)
+priv struct ReplayState {
+    current_step: u64
+    last_used: Option<u64>
+    replay_accepted: bool
+    monotonic_broken: bool
+}
+
+/// Actions offered to the TOTP replay model and real `verify_totp` SUT.
+@derive(Copy, Eq, Hash)
+priv enum ReplayAction {
+    /// Advance clock by one time step.
+    Tick
+    /// Submit the valid TOTP code generated for `target_step`.
+    SubmitStep { target_step: u64 }
+    /// Submit a guaranteed-invalid code.
+    SubmitInvalid
+}
+
+/// Specification model for TOTP verification with window `1` and monotonic replay guard.
+@derive(Copy)
+priv struct ReplayModel {
+    max_step: u64
+    allow_replay_bug: bool
+}
+
+priv fn replay_action_name(a: ReplayAction) -> str {
+    match a {
+        .Tick => "tick"
+        .SubmitStep { target_step } => "submit($target_step)"
+        .SubmitInvalid => "submit_invalid"
+    }
+}
+
+impl verify.Named<ReplayAction> for ReplayModel {
+    fn action_name(_m: Self, a: ReplayAction) -> str { replay_action_name(a) }
+}
+
+impl verify.Model<ReplayState, ReplayAction> for ReplayModel {
+    fn init(_m: Self, mut out: Vec<ReplayState>) {
+        out.push(ReplayState {
+            current_step: 1,
+            last_used: .None,
+            replay_accepted: false,
+            monotonic_broken: false,
+        })
+    }
+
+    fn actions(m: Self, s: ReplayState, mut out: Vec<ReplayAction>) {
+        if s.current_step < m.max_step {
+            out.push(.Tick)
+        }
+        // Offer previous step, current step, next step, and an out-of-window step
+        if s.current_step >= 1 {
+            out.push(.SubmitStep { target_step: s.current_step - 1 })
+        }
+        out.push(.SubmitStep { target_step: s.current_step })
+        out.push(.SubmitStep { target_step: s.current_step + 1 })
+        out.push(.SubmitStep { target_step: s.current_step + 2 })
+        out.push(.SubmitInvalid)
+    }
+
+    fn step(m: Self, s: ReplayState, a: ReplayAction) -> Option<ReplayState> {
+        match a {
+            .Tick => {
+                if s.current_step >= m.max_step { return .None }
+                .Some(ReplayState { current_step: s.current_step + 1, ..s })
+            }
+            .SubmitInvalid => .Some(s)
+            .SubmitStep { target_step } => {
+                let in_window = if target_step >= s.current_step {
+                    target_step - s.current_step <= 1
+                } else {
+                    s.current_step - target_step <= 1
+                }
+                if !in_window {
+                    return .Some(s)
+                }
+                let already_used = match s.last_used {
+                    .Some(last) => target_step <= last
+                    .None => false
+                }
+                if already_used {
+                    if m.allow_replay_bug {
+                        return .Some(ReplayState { replay_accepted: true, ..s })
+                    }
+                    return .Some(s)
+                }
+                let mono_bad = match s.last_used {
+                    .Some(last) => target_step <= last
+                    .None => false
+                }
+                .Some(ReplayState {
+                    last_used: .Some(target_step),
+                    monotonic_broken: s.monotonic_broken || mono_bad,
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: ReplayState, mut broken: Vec<verify.FailureId>) {
+        if s.replay_accepted {
+            broken.push(verify.FailureId.invariant("replay", verify.FailureKind.Custom("replay-accepted")))
+        }
+        if s.monotonic_broken {
+            broken.push(verify.FailureId.invariant("replay", verify.FailureKind.Custom("non-monotonic-step")))
+        }
+    }
+}
+
+/// Real `verify_totp` System Under Test for `Spec.conform`.
+priv struct ReplaySut {
+    secret: Vec<u8>
+    config: TotpConfig
+    current_step: u64
+    last_used: Option<u64>
+    replay_accepted: bool
+    monotonic_broken: bool
+}
+
+impl verify.Sut<ReplayState, ReplayAction> for ReplaySut {
+    fn reset(mut sut: Self) {
+        sut.current_step = 1
+        sut.last_used = .None
+        sut.replay_accepted = false
+        sut.monotonic_broken = false
+    }
+
+    fn apply(mut sut: Self, a: ReplayAction) fails { verify.Refused } {
+        match a {
+            .Tick => {
+                if sut.current_step >= 4 { fail verify.Refused {} }
+                sut.current_step += 1
+            }
+            .SubmitInvalid => {
+                let opts = VerifyOptions { window: 1, last_used_step: sut.last_used }
+                let now = sut.current_step * sut.config.period
+                let res = (try verify_totp(sut.secret, "xxxxxx", now, sut.config, opts)).ok()
+                if res != .Some(.Invalid) {
+                    sut.replay_accepted = true
+                }
+            }
+            .SubmitStep { target_step } => {
+                let code = (try hotp(sut.secret, target_step, sut.config.hotp_config())).ok() ?? "000000"
+                let opts = VerifyOptions { window: 1, last_used_step: sut.last_used }
+                let now = sut.current_step * sut.config.period
+                let res = (try verify_totp(sut.secret, code, now, sut.config, opts)).ok() ?? .Invalid
+                match res {
+                    .Valid { step } => {
+                        if sut.last_used is .Some(prev) {
+                            if step <= prev {
+                                sut.replay_accepted = true
+                                sut.monotonic_broken = true
+                            }
+                        }
+                        sut.last_used = .Some(step)
+                    }
+                    .Replayed { .. } => ()
+                    .Invalid => ()
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> ReplayState {
+        ReplayState {
+            current_step: sut.current_step,
+            last_used: sut.last_used,
+            replay_accepted: sut.replay_accepted,
+            monotonic_broken: sut.monotonic_broken,
+        }
+    }
+}
+
+test "model: TOTP monotonic replay protection (explore, conform, mutation gate)" {
+    let sp = verify.spec<ReplayModel, ReplayState, ReplayAction>(ReplayModel {
+        max_step: 4,
+        allow_replay_bug: false,
+    })
+    let explored = sp.explore(.{ name: "totp_replay", deadlock: false })
+
+    let sut = ReplaySut {
+        secret: b"12345678901234567890",
+        config: TotpConfig.default(),
+        current_step: 1,
+        last_used: .None,
+        replay_accepted: false,
+        monotonic_broken: false,
+    }
+    sp.conform(explored, mut sut, .{ name: "totp_replay_sut" })
+
+    // Mutation gate: removing replay check must violate the invariant.
+    let mutant = verify.spec<ReplayModel, ReplayState, ReplayAction>(ReplayModel {
+        max_step: 4,
+        allow_replay_bug: true,
+    }).try_explore(.{ name: "totp_replay_mutant", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "replay_guard_disabled",
+            mutant,
+            .{ op: .Some("replay"), kind: .Some(.Custom("replay-accepted")) },
+        ),
+    ])
+}
+
+// ============================================================================
+// Exhaustive Model Checking & SUT Conformance: Single-Use Recovery Code Vault
+// ============================================================================
+
+/// Abstract state of a 3-code single-use recovery vault.
+@derive(Copy, Eq, Hash)
+priv struct VaultState {
+    used_mask: u8
+    remaining: u64
+    double_spend: bool
+}
+
+/// Actions against the 3-code recovery vault.
+@derive(Copy, Eq, Hash)
+priv enum VaultAction {
+    /// Attempt to consume recovery code `idx` (`0..3`), optionally normalized/messed up.
+    Redeem { idx: u8 }
+    /// Attempt to consume an unknown recovery code.
+    RedeemUnknown
+}
+
+@derive(Copy)
+priv struct VaultModel {
+    allow_double_spend: bool
+}
+
+impl verify.Named<VaultAction> for VaultModel {
+    fn action_name(_m: Self, a: VaultAction) -> str {
+        match a {
+            .Redeem { idx } => "redeem($idx)"
+            .RedeemUnknown => "redeem_unknown"
+        }
+    }
+}
+
+impl verify.Model<VaultState, VaultAction> for VaultModel {
+    fn init(_m: Self, mut out: Vec<VaultState>) {
+        out.push(VaultState { used_mask: 0u8, remaining: 3, double_spend: false })
+    }
+
+    fn actions(_m: Self, _s: VaultState, mut out: Vec<VaultAction>) {
+        out.push(.Redeem { idx: 0u8 })
+        out.push(.Redeem { idx: 1u8 })
+        out.push(.Redeem { idx: 2u8 })
+        out.push(.RedeemUnknown)
+    }
+
+    fn step(m: Self, s: VaultState, a: VaultAction) -> Option<VaultState> {
+        match a {
+            .RedeemUnknown => .Some(s)
+            .Redeem { idx } => {
+                if idx >= 3u8 { return .None }
+                let bit: u8 = 1u8 << idx
+                if (s.used_mask & bit) != 0u8 {
+                    if m.allow_double_spend {
+                        return .Some(VaultState { double_spend: true, ..s })
+                    }
+                    return .Some(s)
+                }
+                .Some(VaultState {
+                    used_mask: s.used_mask | bit,
+                    remaining: s.remaining - 1,
+                    double_spend: s.double_spend,
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: VaultState, mut broken: Vec<verify.FailureId>) {
+        if s.double_spend {
+            broken.push(verify.FailureId.invariant("vault", verify.FailureKind.Custom("double-spend")))
+        }
+        let used_count = s.used_mask.popcount().to_u64()
+        if used_count + s.remaining != 3 {
+            broken.push(verify.FailureId.invariant("vault", verify.FailureKind.Custom("count-mismatch")))
+        }
+    }
+}
+
+priv struct VaultSut {
+    codes: Vec<str>
+    initial_hashes: Vec<RecoveryCodeHash>
+    active_hashes: Vec<RecoveryCodeHash>
+    used_mask: u8
+    double_spend: bool
+}
+
+impl verify.Sut<VaultState, VaultAction> for VaultSut {
+    fn reset(mut sut: Self) {
+        sut.active_hashes = sut.initial_hashes.clone()
+        sut.used_mask = 0u8
+        sut.double_spend = false
+    }
+
+    fn apply(mut sut: Self, a: VaultAction) fails { verify.Refused } {
+        match a {
+            .RedeemUnknown => {
+                if consume_recovery_code("ZZZZ-ZZZZ", mut sut.active_hashes, b"vault-salt") {
+                    sut.double_spend = true
+                }
+            }
+            .Redeem { idx } => {
+                if idx >= 3u8 { fail verify.Refused {} }
+                let bit: u8 = 1u8 << idx
+                let was_used = (sut.used_mask & bit) != 0u8
+                let ok = consume_recovery_code(sut.codes[idx.to_u64()], mut sut.active_hashes, b"vault-salt")
+                if ok {
+                    if was_used {
+                        sut.double_spend = true
+                    }
+                    sut.used_mask = sut.used_mask | bit
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> VaultState {
+        VaultState {
+            used_mask: sut.used_mask,
+            remaining: sut.active_hashes.len(),
+            double_spend: sut.double_spend,
+        }
+    }
+}
+
+test "model: single-use recovery code vault (explore, conform, mutation gate)" {
+    let entropy: [u8; 15] = [
+        0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa,
+        0x12, 0x34, 0x56, 0x78, 0x9a,
+    ]
+    let (codes, hashes) = generate_recovery_set(entropy, 3, RecoveryConfig.default(), b"vault-salt")?
+
+    let sp = verify.spec<VaultModel, VaultState, VaultAction>(VaultModel { allow_double_spend: false })
+    let explored = sp.explore(.{ name: "recovery_vault", deadlock: false })
+
+    let sut = VaultSut {
+        codes,
+        initial_hashes: hashes.clone(),
+        active_hashes: hashes,
+        used_mask: 0u8,
+        double_spend: false,
+    }
+    sp.conform(explored, mut sut, .{ name: "recovery_vault_sut" })
+
+    let mutant = verify.spec<VaultModel, VaultState, VaultAction>(VaultModel { allow_double_spend: true })
+        .try_explore(.{ name: "recovery_vault_mutant", deadlock: false }).verdict
+
+    verify.assert_all_break([
+        verify.breaks(
+            "recovery_double_spend",
+            mutant,
+            .{ op: .Some("vault"), kind: .Some(.Custom("double-spend")) },
+        ),
+    ])
+}

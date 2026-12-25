@@ -1,0 +1,74 @@
+/// End-to-end runnable example for `blood-totp`.
+///
+/// Demonstrates Base32 encoding/decoding, `otpauth://` URI provisioning, HOTP/TOTP generation
+/// and verification with replay protection, and hashed single-use recovery codes.
+namespace totp_examples
+
+/// Runs the `blood-totp` walkthrough and prints results to stdout.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try {
+        run_demo()?
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("io error ($kind) on $path")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("totp error: $err")
+            1u8
+        }
+    }
+}
+
+priv fn run_demo() needs { std.sys.Stdio } fails { totp.Error, std.sys.IoError } {
+    // 1. Provision a TOTP secret and format an otpauth:// URI (e.g. for a QR code).
+    let secret: Vec<u8> = b"12345678901234567890"
+    let cfg = totp.TotpConfig.default()
+    let uri = totp.OtpAuthUri.totp("alice@example.com", secret.clone(), .Some("Acme"), cfg)
+    let encoded_uri = totp.format_uri(uri)?
+    let parsed = totp.parse_uri(encoded_uri)?
+    std.sys.Stdio.write_out("Provisioning URI: $encoded_uri\n")?
+
+    // 2. Generate and verify a TOTP code with +/-1 step skew window and replay protection.
+    let now: u64 = 1_700_000_000
+    let code = totp.totp(parsed.secret, now, cfg)?
+    std.sys.Stdio.write_out("TOTP at $now: $code\n")?
+
+    let opts = totp.VerifyOptions.default()
+    let first = totp.verify_totp(parsed.secret, code, now + 15, cfg, opts)?
+    match first {
+        .Valid { step } => {
+            std.sys.Stdio.write_out("Verified at time step $step\n")?
+            let replay = totp.verify_totp(
+                parsed.secret,
+                code,
+                now + 15,
+                cfg,
+                opts.with_last_used_step(step),
+            )?
+            std.sys.Stdio.write_out("Replay check: $replay\n")?
+        }
+        .Invalid => std.sys.Stdio.write_out("Invalid code\n")?
+        .Replayed { step } => std.sys.Stdio.write_out("Replayed step $step\n")?
+    }
+
+    // 3. Generate an HOTP code (RFC 4226) and verify with lookahead.
+    let hcfg = totp.HotpConfig.default()
+    let hotp_code = totp.hotp(secret, 0, hcfg)?
+    let hotp_match = totp.verify_hotp(secret, hotp_code, 0, hcfg, 3)?
+    std.sys.Stdio.write_out("HOTP counter 0: $hotp_code (matched: $hotp_match)\n")?
+
+    // 4. Generate recovery codes from caller-supplied random bytes, store hashes, and consume one.
+    let entropy: [u8; 15] = [
+        0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa,
+        0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ]
+    let rcfg = totp.RecoveryConfig.default()
+    let (display_codes, stored_hashes) = totp.generate_recovery_set(entropy, 3, rcfg, b"user-42")?
+    std.sys.Stdio.write_out("Recovery code[0]: ${display_codes[0]}\n")?
+    let consumed = totp.consume_recovery_code(display_codes[0], mut stored_hashes, b"user-42")
+    let reused = totp.consume_recovery_code(display_codes[0], mut stored_hashes, b"user-42")
+    std.sys.Stdio.write_out("Consumed: $consumed, Reused: $reused, Remaining: ${stored_hashes.len()}\n")?
+}

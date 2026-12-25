@@ -1,0 +1,14 @@
+.blood/
+.blood-db/
+/target/
+/blood-totp-examples
+*.o
+*.a
+*.so
+*.dylib
+*.dSYM/
+*.db
+*.db-*
+.DS_Store
+.env
+.env.*

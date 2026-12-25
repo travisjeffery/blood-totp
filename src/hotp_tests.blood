@@ -1,0 +1,82 @@
+/// Unit tests and RFC 4226 Appendix D test vectors for HOTP.
+namespace totp
+
+test "HOTP RFC 4226 Appendix D test vectors (counters 0..9)" {
+    let secret = b"12345678901234567890"
+    let expected: [str; 10] = [
+        "755224",
+        "287082",
+        "359152",
+        "969429",
+        "338314",
+        "254676",
+        "287922",
+        "162583",
+        "399871",
+        "520489",
+    ]
+    let cfg = HotpConfig.default()
+    for i in 0..10 {
+        let code = hotp(secret, i, cfg)?
+        assert code == expected[i]
+        assert verify_hotp(secret, code, i, cfg, 0)? == .Some(i)
+    }
+}
+
+test "HOTP supports 6, 7, and 8 digits and preserves leading zeros" {
+    let secret = b"12345678901234567890"
+    // Counter 0 dynamic truncation is 0x4c93cf18 = 1284755224
+    assert hotp(secret, 0, HotpConfig.default().with_digits(6))? == "755224"
+    assert hotp(secret, 0, HotpConfig.default().with_digits(7))? == "4755224"
+    assert hotp(secret, 0, HotpConfig.default().with_digits(8))? == "84755224"
+
+    // Leading zero formatting
+    assert format_code(0, 6)? == "000000"
+    assert format_code(42, 6)? == "000042"
+    assert format_code(7081804, 8)? == "07081804"
+    assert format_code(1_000_005, 6)? == "000005"
+}
+
+test "HOTP supports SHA-256 and SHA-512 algorithms" {
+    let secret256 = b"12345678901234567890123456789012"
+    let secret512 = b"1234567890123456789012345678901234567890123456789012345678901234"
+    let cfg256 = HotpConfig.default().with_algorithm(.Sha256).with_digits(8)
+    let cfg512 = HotpConfig.default().with_algorithm(.Sha512).with_digits(8)
+
+    // Counter 1 matches RFC 6238 t=59 (59 / 30 == 1)
+    assert hotp(secret256, 1, cfg256)? == "46119246"
+    assert hotp(secret512, 1, cfg512)? == "90693936"
+}
+
+test "HOTP verify lookahead resynchronization and syntax rejection" {
+    let secret = b"12345678901234567890"
+    let cfg = HotpConfig.default()
+
+    // Code at counter 3 accepted from counter 0 with lookahead 5
+    assert verify_hotp(secret, "969429", 0, cfg, 5)? == .Some(3)
+    // Code at counter 3 rejected from counter 0 with lookahead 2
+    assert verify_hotp(secret, "969429", 0, cfg, 2)? == .None
+    // Code at counter 0 rejected once counter advances to 1
+    assert verify_hotp(secret, "755224", 1, cfg, 5)? == .None
+
+    // Near u64.MAX saturates without overflow
+    let max_code = hotp(secret, std.u64.MAX, cfg)?
+    assert verify_hotp(secret, max_code, std.u64.MAX - 1, cfg, 5)? == .Some(std.u64.MAX)
+
+    // Invalid code syntax rejected cleanly
+    assert verify_hotp(secret, "", 0, cfg, 1)? == .None
+    assert verify_hotp(secret, "75522", 0, cfg, 1)? == .None
+    assert verify_hotp(secret, "7552240", 0, cfg, 1)? == .None
+    assert verify_hotp(secret, "75522a", 0, cfg, 1)? == .None
+}
+
+test "HOTP rejects empty secret and invalid digits" {
+    let empty: [u8; 0] = []
+    let secret = b"12345678901234567890"
+
+    assert (try hotp(empty, 0)) is .Err(.EmptySecret)
+    assert (try verify_hotp(empty, "755224", 0)) is .Err(.EmptySecret)
+    assert (try hotp(secret, 0, HotpConfig.default().with_digits(5))) is .Err(.InvalidDigits { digits: 5 })
+    assert (try hotp(secret, 0, HotpConfig.default().with_digits(9))) is .Err(.InvalidDigits { digits: 9 })
+    assert (try format_code(123, 0)) is .Err(.InvalidDigits { digits: 0 })
+}

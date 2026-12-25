@@ -1,0 +1,63 @@
+/// Tests verifying the runnable example and all README usage snippets compile and pass.
+namespace totp_examples
+
+test "example walkthrough runs end-to-end" {
+    provide { std.sys.Stdio.Capture } {
+        run_demo()?
+        let out = std.sys.Stdio.CaptureControl.stdout_text()?
+        assert out.contains("Provisioning URI: otpauth://totp/Acme:alice%40example.com?")
+        assert out.contains("Replay check: Verification.Replayed")
+        assert out.contains("HOTP counter 0: 755224")
+        assert out.contains("Consumed: true, Reused: false, Remaining: 2")
+    }
+}
+
+test "README TOTP, HOTP, URI, and recovery code snippets compile and pass" {
+    // TOTP snippet
+    let secret = totp.decode_base32("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")?
+    let cfg = totp.TotpConfig.default()
+    let now: u64 = 1_700_000_000
+    let code = totp.totp(secret, now, cfg)?
+    let opts = totp.VerifyOptions.default()
+    let verified = totp.verify_totp(secret, code, now + 15, cfg, opts)?
+    assert verified is .Valid { step: _ }
+    if verified is .Valid { step } {
+        let again = totp.verify_totp(secret, code, now + 15, cfg, opts.with_last_used_step(step))?
+        assert again == .Replayed { step }
+    }
+    let used = Set.new<u64>()
+    let res = totp.verify_totp_with(secret, code, now, cfg, 1) { step => used.contains(step) }?
+    assert res.is_valid()
+
+    // HOTP snippet
+    let hsec = b"12345678901234567890"
+    let hcfg = totp.HotpConfig.default()
+    let hcode = totp.hotp(hsec, 0, hcfg)?
+    assert hcode == "755224"
+    let matched = totp.verify_hotp(hsec, hcode, 0, hcfg, 5)?
+    assert matched == .Some(0)
+
+    // URI snippet
+    let usec: Vec<u8> = b"12345678901234567890"
+    let ucfg = totp.TotpConfig.default().with_algorithm(.Sha256).with_digits(8).with_period(30)
+    let uri = totp.OtpAuthUri.totp("alice@example.com", usec, .Some("Acme Corp"), ucfg)
+    let encoded = totp.format_uri(uri)?
+    let parsed = totp.parse_uri(encoded)?
+    assert parsed == uri
+
+    // Recovery snippet
+    let rcfg = totp.RecoveryConfig.default()
+    assert rcfg.required_bytes(3) == 15
+    let entropy: [u8; 15] = [
+        0x11, 0x22, 0x33, 0x44, 0x55,
+        0x66, 0x77, 0x88, 0x99, 0xaa,
+        0xbb, 0xcc, 0xdd, 0xee, 0xff,
+    ]
+    let salt = b"account:alice"
+    let (display_codes, stored_hashes) = totp.generate_recovery_set(entropy, 3, rcfg, salt)?
+    let hex = stored_hashes[0].to_hex()
+    let reloaded = totp.RecoveryCodeHash.from_hex(hex)?
+    assert reloaded == stored_hashes[0]
+    assert totp.consume_recovery_code(display_codes[0], mut stored_hashes, salt)
+    assert !totp.consume_recovery_code(display_codes[0], mut stored_hashes, salt)
+}
